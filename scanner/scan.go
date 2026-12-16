@@ -15,6 +15,7 @@ type Result struct {
 	State    string     `json:"state"`
 	Service  string     `json:"service,omitempty"`
 	CVEHints []CVEMatch `json:"cve_hints,omitempty"`
+	WebInfo  *WebInfo   `json:"web_info,omitempty"`
 }
 
 type ScanReport struct {
@@ -100,7 +101,7 @@ func RunScan(ctx context.Context, cfg *Config, ports []int) ScanReport {
 					if cfg.UDP {
 						scanPortUDP(ctx, cfg.Target, port, cfg.Timeout, results)
 					} else {
-						scanPortTCP(ctx, cfg.Target, port, cfg.Timeout, cfg.GrabBanners, results)
+						scanPortTCP(ctx, cfg.Target, port, cfg.Timeout, cfg.GrabBanners, cfg.WebTriage, results)
 					}
 					atomic.AddInt64(&scanned, 1)
 				case <-ctx.Done():
@@ -146,7 +147,7 @@ func RunScan(ctx context.Context, cfg *Config, ports []int) ScanReport {
 	}
 }
 
-func scanPortTCP(ctx context.Context, target string, port int, timeoutMs int, grabBanner bool, results chan<- Result) {
+func scanPortTCP(ctx context.Context, target string, port int, timeoutMs int, grabBanner bool, webTriage bool, results chan<- Result) {
 	address := fmt.Sprintf("%s:%d", target, port)
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 
@@ -164,6 +165,9 @@ func scanPortTCP(ctx context.Context, target string, port int, timeoutMs int, gr
 	if grabBanner {
 		res.Service = GrabBanner(ctx, target, port, timeoutMs)
 		res.CVEHints = CorrelateCVEs(res.Service)
+	}
+	if webTriage {
+		res.WebInfo = ProbeWeb(ctx, target, port, timeoutMs)
 	}
 	results <- res
 }

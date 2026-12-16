@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/J3anP/falken/scanner"
 )
@@ -50,6 +52,22 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
+	if cfg.Watch > 0 {
+		runWatch(ctx, cfg, targets, ports, scope)
+		return
+	}
+
+	reports := scanAll(ctx, cfg, targets, ports, scope, true)
+	if err := writeOutputs(cfg, reports); err != nil {
+		scanner.LogError("%v", err)
+		os.Exit(1)
+	}
+}
+
+// scanAll corre el pipeline completo sobre cada objetivo, saltando los que
+// estén fuera de scope. Con verbose=false no imprime los reportes por
+// objetivo (lo usa el modo --watch a partir del segundo ciclo).
+func scanAll(ctx context.Context, cfg *scanner.Config, targets []string, ports []int, scope *scanner.Scope, verbose bool) []scanner.ScanReport {
 	var reports []scanner.ScanReport
 
 	for _, target := range targets {
@@ -58,39 +76,162 @@ func main() {
 			continue
 		}
 
-		report := runTargetPipeline(ctx, cfg, target, ports)
+		report := runTargetPipeline(ctx, cfg, target, ports, verbose)
 		reports = append(reports, report)
 
 		if ctx.Err() != nil {
 			break
 		}
 	}
+	return reports
+}
 
+// writeOutputs escribe todos los formatos de salida pedidos por flags.
+func writeOutputs(cfg *scanner.Config, reports []scanner.ScanReport) error {
 	if cfg.OutputPath != "" {
 		if err := exportReports(reports, cfg.OutputPath); err != nil {
-			scanner.LogError("%v", err)
-			os.Exit(1)
+			return err
 		}
 		scanner.LogSuccess("Resultados exportados a %s", cfg.OutputPath)
 	}
+
+	if cfg.OutputGrep != "" {
+		if err := scanner.ExportGrepable(reports, cfg.OutputGrep); err != nil {
+			return err
+		}
+		scanner.LogSuccess("Lista greppable exportada a %s", cfg.OutputGrep)
+	}
+
+	if cfg.ReportPath != "" {
+		if err := scanner.ExportMarkdown(reports, cfg.ReportPath); err != nil {
+			return err
+		}
+		scanner.LogSuccess("Informe Markdown generado en %s", cfg.ReportPath)
+	}
+	return nil
 }
 
-// resolveTargets devuelve la lista de objetivos a escanear: ya sea el
-// único objetivo pasado por -t, o todos los que vengan en el archivo -tL.
-func resolveTargets(cfg *scanner.Config) ([]string, error) {
-	if cfg.TargetsFile != "" {
-		return scanner.LoadTargetsFile(cfg.TargetsFile)
+// minWatchInterval evita re-escanear un objetivo en bucle cerrado por un
+// typo en --watch (ej. 10s en vez de 10m).
+const minWatchInterval = time.Minute
+
+// runWatch re-escanea todos los objetivos cada cfg.Watch. Guarda un
+// snapshot JSON por objetivo y ciclo en cfg.WatchDir (compatibles con
+// --diff-old/--diff-new) y solo imprime lo que cambió respecto al ciclo
+// anterior. Se detiene con Ctrl+C.
+func runWatch(ctx context.Context, cfg *scanner.Config, targets []string, ports []int, scope *scanner.Scope) {
+	if cfg.Watch < minWatchInterval {
+		scanner.LogError("El intervalo de --watch debe ser de al menos %s (recibido: %s)", minWatchInterval, cfg.Watch)
+		os.Exit(1)
 	}
-	return []string{cfg.Target}, nil
+	if err := os.MkdirAll(cfg.WatchDir, 0755); err != nil {
+		scanner.LogError("No se pudo crear %s: %v", cfg.WatchDir, err)
+		os.Exit(1)
+	}
+
+	scanner.LogInfo("Modo monitoreo: re-escaneo cada %s, snapshots en %s (Ctrl+C para salir)", cfg.Watch, cfg.WatchDir)
+
+	previous := map[string]scanner.ScanReport{}
+
+	for cycle := 1; ; cycle++ {
+		first := cycle == 1
+		reports := scanAll(ctx, cfg, targets, ports, scope, first)
+
+		// Un ciclo interrumpido a la mitad no se guarda ni se compara:
+		// generaría falsos "puertos cerrados".
+		if ctx.Err() != nil {
+			fmt.Println()
+			scanner.LogInfo("Monitoreo detenido.")
+			return
+		}
+
+		stamp := time.Now().Format("20060102-150405")
+		changed := 0
+
+		for _, r := range reports {
+			if !r.HostAlive {
+				scanner.LogError("[%s] %s no respondió en este ciclo; se mantiene la referencia anterior", stamp, r.Target)
+				continue
+			}
+
+			snap := filepath.Join(cfg.WatchDir, fmt.Sprintf("%s_%s.json", safeFileName(r.Target), stamp))
+			if err := scanner.ExportJSON(r, snap); err != nil {
+				scanner.LogError("No se pudo guardar el snapshot de %s: %v", r.Target, err)
+			}
+
+			if old, ok := previous[r.Target]; ok {
+				d := scanner.DiffScanReports(old, r)
+				if d.HasChanges() {
+					changed++
+					scanner.LogSuccess("[%s] Cambios detectados en %s", stamp, r.Target)
+					printDiff(d)
+				}
+			}
+			previous[r.Target] = r
+		}
+
+		if !first && changed == 0 {
+			scanner.LogInfo("[%s] Ciclo %d: sin cambios en %d objetivo(s)", stamp, cycle, len(reports))
+		}
+
+		// Los formatos de salida (-o, -oG, --report) se sobrescriben con el
+		// estado más reciente en cada ciclo.
+		if err := writeOutputs(cfg, reports); err != nil {
+			scanner.LogError("%v", err)
+		}
+
+		select {
+		case <-time.After(cfg.Watch):
+		case <-ctx.Done():
+			fmt.Println()
+			scanner.LogInfo("Monitoreo detenido.")
+			return
+		}
+	}
+}
+
+// safeFileName convierte un objetivo (IP, dominio) en un nombre de archivo
+// válido en Windows y Linux.
+func safeFileName(s string) string {
+	r := strings.NewReplacer(":", "_", "/", "_", "\\", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
+	return r.Replace(s)
+}
+
+// resolveTargets devuelve la lista final de objetivos a escanear: toma el
+// único objetivo de -t o todos los de -tL, y expande cualquier entrada que
+// sea un rango CIDR (ej. 10.0.0.0/24) a sus IPs individuales.
+func resolveTargets(cfg *scanner.Config) ([]string, error) {
+	var raw []string
+	if cfg.TargetsFile != "" {
+		var err error
+		raw, err = scanner.LoadTargetsFile(cfg.TargetsFile)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		raw = []string{cfg.Target}
+	}
+
+	var targets []string
+	for _, t := range raw {
+		expanded, err := scanner.ExpandTarget(t)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, expanded...)
+	}
+	return targets, nil
 }
 
 // runTargetPipeline corre todo el pipeline (passive recon, WAF, scan,
 // reporte por terminal) para un único objetivo.
-func runTargetPipeline(ctx context.Context, cfg *scanner.Config, target string, ports []int) scanner.ScanReport {
+func runTargetPipeline(ctx context.Context, cfg *scanner.Config, target string, ports []int, verbose bool) scanner.ScanReport {
 	targetCfg := *cfg
 	targetCfg.Target = target
 
-	printScanInfo(&targetCfg, ports)
+	if verbose {
+		printScanInfo(&targetCfg, ports)
+	}
 
 	var passiveReport *scanner.PassiveReport
 	if cfg.Passive {
@@ -107,7 +248,7 @@ func runTargetPipeline(ctx context.Context, cfg *scanner.Config, target string, 
 		}
 	}
 
-	if !cfg.SkipDiscovery {
+	if verbose && !cfg.SkipDiscovery {
 		scanner.LogInfo("Verificando host...")
 	}
 
@@ -115,15 +256,18 @@ func runTargetPipeline(ctx context.Context, cfg *scanner.Config, target string, 
 	report.Passive = passiveReport
 
 	if !report.HostAlive {
-		scanner.LogError("Host no responde (usa -Pn para forzar el escaneo): %s", target)
+		if verbose {
+			scanner.LogError("Host no responde (usa -Pn para forzar el escaneo): %s", target)
+		}
 		return report
 	}
 
-	if passiveReport != nil {
-		printPassiveReport(*passiveReport)
+	if verbose {
+		if passiveReport != nil {
+			printPassiveReport(*passiveReport)
+		}
+		printFinalReport(report, len(ports), cfg.WAFDetect, wafResult)
 	}
-
-	printFinalReport(report, len(ports), cfg.WAFDetect, wafResult)
 
 	return report
 }
@@ -155,7 +299,7 @@ func printDiff(d scanner.DiffResult) {
 			if r.Service != "" {
 				fmt.Printf("    + %-6d  %s\n", r.Port, r.Service)
 			} else {
-				fmt.Printf("    + %-6d\n", r.Port)
+				fmt.Printf("    + %d\n", r.Port)
 			}
 		}
 	}
@@ -163,7 +307,11 @@ func printDiff(d scanner.DiffResult) {
 	if len(d.ClosedPorts) > 0 {
 		fmt.Printf("  Puertos cerrados (%d):\n", len(d.ClosedPorts))
 		for _, r := range d.ClosedPorts {
-			fmt.Printf("    - %-6d  (antes: %s)\n", r.Port, r.Service)
+			if r.Service != "" {
+				fmt.Printf("    - %-6d  (antes: %s)\n", r.Port, r.Service)
+			} else {
+				fmt.Printf("    - %d\n", r.Port)
+			}
 		}
 	}
 
@@ -291,6 +439,16 @@ func printFinalReport(report scanner.ScanReport, portsScanned int, wafRequested 
 			}
 			for _, hint := range r.CVEHints {
 				fmt.Printf("           ⚠ %s — %s\n", strings.Join(hint.CVEIDs, ", "), hint.Note)
+			}
+			if r.WebInfo != nil {
+				line := fmt.Sprintf("           web: %s %d", r.WebInfo.Scheme, r.WebInfo.StatusCode)
+				if r.WebInfo.Server != "" {
+					line += fmt.Sprintf("  Server: %s", r.WebInfo.Server)
+				}
+				if r.WebInfo.Title != "" {
+					line += fmt.Sprintf("  — %q", r.WebInfo.Title)
+				}
+				fmt.Println(line)
 			}
 		}
 	}

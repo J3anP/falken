@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"time"
 )
 
 // Opciones
@@ -19,10 +20,16 @@ type Config struct {
 	UDP           bool // -sU
 	WAFDetect     bool
 	Passive       bool
-	TargetsFile   string // -tL
-	ScopeFile     string // --scope-file
-	DiffOld       string // --diff-old
-	DiffNew       string // --diff-new
+	TargetsFile   string        // -tL
+	ScopeFile     string        // --scope-file
+	DiffOld       string        // --diff-old
+	DiffNew       string        // --diff-new
+	WebTriage     bool          // -wt
+	OutputGrep    string        // -oG
+	ReportPath    string        // --report
+	Watch         time.Duration // --watch
+	WatchDir      string        // --watch-dir
+	ConfigPath    string        // --config
 }
 
 func ParseFlags() *Config {
@@ -54,12 +61,39 @@ func ParseFlags() *Config {
 	flag.StringVar(&cfg.DiffOld, "diff-old", "", "Path to an earlier JSON report (used with --diff-new to diff two scans instead of scanning)")
 	flag.StringVar(&cfg.DiffNew, "diff-new", "", "Path to a newer JSON report (used with --diff-old)")
 
+	flag.BoolVar(&cfg.WebTriage, "wt", false, "Lightweight HTTP(S) triage on open ports: status code, Server header, page title")
+	flag.StringVar(&cfg.OutputGrep, "oG", "", "Write a simple greppable host:port list to this path, for chaining with other tools")
+
+	flag.StringVar(&cfg.ReportPath, "report", "", "Write a Markdown report (summary, ports, CVE hints, web triage, passive recon) to this path")
+	flag.DurationVar(&cfg.Watch, "watch", 0, "Continuous monitoring: re-scan every interval (e.g. 30m, 6h) and only report changes")
+	flag.StringVar(&cfg.WatchDir, "watch-dir", "falken-snapshots", "Directory where --watch stores one JSON snapshot per cycle")
+	flag.StringVar(&cfg.ConfigPath, "config", "", "Config file with default options (key = value). Defaults to ~/.falken.conf if it exists")
+
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Uso: %s -t <target> -p <ports> [opciones]\n\n", os.Args[0])
 		flag.PrintDefaults()
 	}
 
 	flag.Parse()
+
+	// Perfil de configuración: los flags pasados por CLI tienen prioridad.
+	explicit := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+
+	confPath := cfg.ConfigPath
+	if confPath == "" {
+		if p := defaultConfigPath(); p != "" {
+			if _, err := os.Stat(p); err == nil {
+				confPath = p
+			}
+		}
+	}
+	if confPath != "" {
+		if err := applyConfigFile(confPath, explicit); err != nil {
+			fmt.Fprintf(os.Stderr, "[-] %v\n", err)
+			os.Exit(1)
+		}
+	}
 
 	diffMode := cfg.DiffOld != "" && cfg.DiffNew != ""
 	if cfg.Target == "" && cfg.TargetsFile == "" && !diffMode {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 )
 
 // ServiceChange describe un puerto cuyo estado o servicio detectado cambió
@@ -43,16 +44,26 @@ func loadReportFromFile(path string) (ScanReport, error) {
 // puertos cuyo banner de servicio cambió (posible actualización, downgrade,
 // o reemplazo del servicio).
 func DiffReports(oldPath, newPath string) (DiffResult, error) {
-	var result DiffResult
-
 	oldReport, err := loadReportFromFile(oldPath)
 	if err != nil {
-		return result, err
+		return DiffResult{}, err
 	}
 	newReport, err := loadReportFromFile(newPath)
 	if err != nil {
-		return result, err
+		return DiffResult{}, err
 	}
+	return DiffScanReports(oldReport, newReport), nil
+}
+
+// HasChanges indica si el diff tiene algo que valga la pena reportar.
+func (d DiffResult) HasChanges() bool {
+	return len(d.NewPorts) > 0 || len(d.ClosedPorts) > 0 || len(d.ChangedPorts) > 0
+}
+
+// DiffScanReports compara dos reportes ya cargados en memoria. Es lo que
+// usa el modo --watch para comparar un ciclo contra el anterior.
+func DiffScanReports(oldReport, newReport ScanReport) DiffResult {
+	var result DiffResult
 
 	result.Target = newReport.Target
 	if result.Target == "" {
@@ -91,5 +102,9 @@ func DiffReports(oldPath, newPath string) (DiffResult, error) {
 		}
 	}
 
-	return result, nil
+	sort.Slice(result.NewPorts, func(i, j int) bool { return result.NewPorts[i].Port < result.NewPorts[j].Port })
+	sort.Slice(result.ClosedPorts, func(i, j int) bool { return result.ClosedPorts[i].Port < result.ClosedPorts[j].Port })
+	sort.Slice(result.ChangedPorts, func(i, j int) bool { return result.ChangedPorts[i].Port < result.ChangedPorts[j].Port })
+
+	return result
 }

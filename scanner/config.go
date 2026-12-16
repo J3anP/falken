@@ -12,13 +12,17 @@ type Config struct {
 	PortsRaw      string
 	Workers       int
 	OutputPath    string
-	RateLimit     int  
-	Timeout       int  
+	RateLimit     int
+	Timeout       int
 	GrabBanners   bool // -sV
 	SkipDiscovery bool // -Pn
 	UDP           bool // -sU
 	WAFDetect     bool
-	Passive bool
+	Passive       bool
+	TargetsFile   string // -tL
+	ScopeFile     string // --scope-file
+	DiffOld       string // --diff-old
+	DiffNew       string // --diff-new
 }
 
 func ParseFlags() *Config {
@@ -44,7 +48,12 @@ func ParseFlags() *Config {
 
 	flag.BoolVar(&cfg.WAFDetect, "waf", false, "Detect WAF/CDN in front of the target via HTTP fingerprinting")
 	flag.BoolVar(&cfg.Passive, "passive", false, "Run passive recon: subdomains (crt.sh), DNS records, WHOIS, favicon hash, security headers")
-	
+
+	flag.StringVar(&cfg.TargetsFile, "tL", "", "File with a list of targets (one per line) instead of a single -t")
+	flag.StringVar(&cfg.ScopeFile, "scope-file", "", "File defining authorized scope (CIDRs/IPs/domains, one per line) — targets outside scope are skipped")
+	flag.StringVar(&cfg.DiffOld, "diff-old", "", "Path to an earlier JSON report (used with --diff-new to diff two scans instead of scanning)")
+	flag.StringVar(&cfg.DiffNew, "diff-new", "", "Path to a newer JSON report (used with --diff-old)")
+
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Uso: %s -t <target> -p <ports> [opciones]\n\n", os.Args[0])
 		flag.PrintDefaults()
@@ -52,7 +61,8 @@ func ParseFlags() *Config {
 
 	flag.Parse()
 
-	if cfg.Target == "" {
+	diffMode := cfg.DiffOld != "" && cfg.DiffNew != ""
+	if cfg.Target == "" && cfg.TargetsFile == "" && !diffMode {
 		flag.Usage()
 		os.Exit(1)
 	}

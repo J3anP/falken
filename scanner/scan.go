@@ -11,9 +11,10 @@ import (
 )
 
 type Result struct {
-	Port    int    `json:"port"`
-	State   string `json:"state"`
-	Service string `json:"service,omitempty"`
+	Port     int        `json:"port"`
+	State    string     `json:"state"`
+	Service  string     `json:"service,omitempty"`
+	CVEHints []CVEMatch `json:"cve_hints,omitempty"`
 }
 
 type ScanReport struct {
@@ -162,6 +163,7 @@ func scanPortTCP(ctx context.Context, target string, port int, timeoutMs int, gr
 	res := Result{Port: port, State: "open"}
 	if grabBanner {
 		res.Service = GrabBanner(ctx, target, port, timeoutMs)
+		res.CVEHints = CorrelateCVEs(res.Service)
 	}
 	results <- res
 }

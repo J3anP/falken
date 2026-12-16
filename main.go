@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -14,29 +15,95 @@ func main() {
 	scanner.PrintBanner()
 	cfg := scanner.ParseFlags()
 
+	// Modo diff: compara dos reportes JSON previos y termina, sin escanear nada.
+	if cfg.DiffOld != "" && cfg.DiffNew != "" {
+		diff, err := scanner.DiffReports(cfg.DiffOld, cfg.DiffNew)
+		if err != nil {
+			scanner.LogError("%v", err)
+			os.Exit(1)
+		}
+		printDiff(diff)
+		return
+	}
+
 	ports, err := scanner.ParsePorts(cfg.PortsRaw)
 	if err != nil {
 		scanner.LogError("%v", err)
 		os.Exit(1)
 	}
 
-	printScanInfo(cfg, ports)
+	targets, err := resolveTargets(cfg)
+	if err != nil {
+		scanner.LogError("%v", err)
+		os.Exit(1)
+	}
+
+	var scope *scanner.Scope
+	if cfg.ScopeFile != "" {
+		scope, err = scanner.LoadScope(cfg.ScopeFile)
+		if err != nil {
+			scanner.LogError("%v", err)
+			os.Exit(1)
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
+	var reports []scanner.ScanReport
+
+	for _, target := range targets {
+		if scope != nil && !scope.Allows(target) {
+			scanner.LogError("Objetivo fuera de scope, se omite: %s", target)
+			continue
+		}
+
+		report := runTargetPipeline(ctx, cfg, target, ports)
+		reports = append(reports, report)
+
+		if ctx.Err() != nil {
+			break
+		}
+	}
+
+	if cfg.OutputPath != "" {
+		if err := exportReports(reports, cfg.OutputPath); err != nil {
+			scanner.LogError("%v", err)
+			os.Exit(1)
+		}
+		scanner.LogSuccess("Resultados exportados a %s", cfg.OutputPath)
+	}
+}
+
+// resolveTargets devuelve la lista de objetivos a escanear: ya sea el
+// único objetivo pasado por -t, o todos los que vengan en el archivo -tL.
+func resolveTargets(cfg *scanner.Config) ([]string, error) {
+	if cfg.TargetsFile != "" {
+		return scanner.LoadTargetsFile(cfg.TargetsFile)
+	}
+	return []string{cfg.Target}, nil
+}
+
+// runTargetPipeline corre todo el pipeline (passive recon, WAF, scan,
+// reporte por terminal) para un único objetivo.
+func runTargetPipeline(ctx context.Context, cfg *scanner.Config, target string, ports []int) scanner.ScanReport {
+	targetCfg := *cfg
+	targetCfg.Target = target
+
+	printScanInfo(&targetCfg, ports)
+
 	var passiveReport *scanner.PassiveReport
 	if cfg.Passive {
 		scanner.LogInfo("Reconocimiento pasivo (crt.sh, DNS, WHOIS, favicon, headers)...")
-		pr := scanner.RunPassiveRecon(ctx, cfg.Target, cfg.Timeout)
+		pr := scanner.RunPassiveRecon(ctx, target, cfg.Timeout)
 		passiveReport = &pr
 	}
 
 	var wafResult string
 	if cfg.WAFDetect {
-		wafResult = scanner.DetectWAF(ctx, cfg.Target, true, cfg.Timeout)
+		wafResult = scanner.DetectWAF(ctx, target, true, cfg.Timeout)
 		if wafResult == "" {
-			wafResult = scanner.DetectWAF(ctx, cfg.Target, false, cfg.Timeout)
+			wafResult = scanner.DetectWAF(ctx, target, false, cfg.Timeout)
 		}
 	}
 
@@ -44,12 +111,12 @@ func main() {
 		scanner.LogInfo("Verificando host...")
 	}
 
-	report := scanner.RunScan(ctx, cfg, ports)
+	report := scanner.RunScan(ctx, &targetCfg, ports)
 	report.Passive = passiveReport
 
 	if !report.HostAlive {
-		scanner.LogError("Host no responde (usa -Pn para forzar el escaneo)")
-		os.Exit(1)
+		scanner.LogError("Host no responde (usa -Pn para forzar el escaneo): %s", target)
+		return report
 	}
 
 	if passiveReport != nil {
@@ -58,13 +125,61 @@ func main() {
 
 	printFinalReport(report, len(ports), cfg.WAFDetect, wafResult)
 
-	if cfg.OutputPath != "" {
-		if err := scanner.ExportJSON(report, cfg.OutputPath); err != nil {
-			scanner.LogError("%v", err)
-			os.Exit(1)
-		}
-		scanner.LogSuccess("Resultados exportados a %s", cfg.OutputPath)
+	return report
+}
+
+// exportReports escribe un único reporte si solo hubo un objetivo, o un
+// arreglo JSON de reportes si se escanearon varios (-tL).
+func exportReports(reports []scanner.ScanReport, path string) error {
+	if len(reports) == 1 {
+		return scanner.ExportJSON(reports[0], path)
 	}
+
+	data, err := json.MarshalIndent(reports, "", "  ")
+	if err != nil {
+		return fmt.Errorf("no se pudo serializar los reportes: %w", err)
+	}
+	return os.WriteFile(path, data, 0644)
+}
+
+func printDiff(d scanner.DiffResult) {
+	separator := strings.Repeat("-", 50)
+
+	fmt.Println("\n" + separator)
+	fmt.Printf("  DIFF — %s\n", d.Target)
+	fmt.Println(separator)
+
+	if len(d.NewPorts) > 0 {
+		fmt.Printf("  Puertos nuevos (%d):\n", len(d.NewPorts))
+		for _, r := range d.NewPorts {
+			if r.Service != "" {
+				fmt.Printf("    + %-6d  %s\n", r.Port, r.Service)
+			} else {
+				fmt.Printf("    + %-6d\n", r.Port)
+			}
+		}
+	}
+
+	if len(d.ClosedPorts) > 0 {
+		fmt.Printf("  Puertos cerrados (%d):\n", len(d.ClosedPorts))
+		for _, r := range d.ClosedPorts {
+			fmt.Printf("    - %-6d  (antes: %s)\n", r.Port, r.Service)
+		}
+	}
+
+	if len(d.ChangedPorts) > 0 {
+		fmt.Printf("  Servicios cambiados (%d):\n", len(d.ChangedPorts))
+		for _, c := range d.ChangedPorts {
+			fmt.Printf("    ~ %-6d  %s  ->  %s\n", c.Port, c.Before, c.After)
+		}
+	}
+
+	if len(d.NewPorts) == 0 && len(d.ClosedPorts) == 0 && len(d.ChangedPorts) == 0 {
+		fmt.Println("  Sin cambios detectados")
+	}
+
+	fmt.Printf("  Sin cambios: %d puerto(s)\n", d.UnchangedPorts)
+	fmt.Println(separator)
 }
 
 func printScanInfo(cfg *scanner.Config, ports []int) {
@@ -124,7 +239,7 @@ func printPassiveReport(pr scanner.PassiveReport) {
 	}
 
 	if pr.FaviconHash != "" {
-		fmt.Printf("\n  Favicon hash  %s)\n", pr.FaviconHash, pr.FaviconHash)
+		fmt.Printf("\n  Favicon hash  %s  (buscable en Shodan: http.favicon.hash:%s)\n", pr.FaviconHash, pr.FaviconHash)
 	}
 
 	if len(pr.SecurityHeaders) > 0 {
@@ -173,6 +288,9 @@ func printFinalReport(report scanner.ScanReport, portsScanned int, wafRequested 
 				fmt.Printf("  %-6d  open   %s\n", r.Port, r.Service)
 			} else {
 				fmt.Printf("  %-6d  open\n", r.Port)
+			}
+			for _, hint := range r.CVEHints {
+				fmt.Printf("           ⚠ %s — %s\n", strings.Join(hint.CVEIDs, ", "), hint.Note)
 			}
 		}
 	}

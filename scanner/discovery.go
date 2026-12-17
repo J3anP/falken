@@ -32,7 +32,7 @@ func IsHostAlive(ctx context.Context, target string, timeoutMs int) bool {
 				aliveChan <- true
 				return
 			}
-			if netErr, ok := err.(net.Error); ok && !netErr.Timeout() {
+			if isAliveError(err) {
 				aliveChan <- true
 			}
 		}(port)

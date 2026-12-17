@@ -35,13 +35,18 @@ func ExportMarkdown(reports []ScanReport, path string) error {
 	b.WriteString(fmt.Sprintf("- Puertos abiertos en total: **%d**\n", totalOpen))
 	b.WriteString(fmt.Sprintf("- Coincidencias con CVEs conocidos: **%d**\n\n", totalCVE))
 
-	b.WriteString("| Objetivo | Estado | Puertos abiertos | Posibles CVEs |\n")
-	b.WriteString("|---|---|---|---|\n")
+	var down []string
+	if alive > 0 {
+		b.WriteString("| Objetivo | Estado | Puertos abiertos | Posibles CVEs |\n")
+		b.WriteString("|---|---|---|---|\n")
+	}
 	for _, r := range reports {
-		state := "activo"
 		if !r.HostAlive {
-			state = "sin respuesta"
-		} else if r.Interrupted {
+			down = append(down, r.Target)
+			continue
+		}
+		state := "activo"
+		if r.Interrupted {
 			state = "interrumpido"
 		}
 		cves := 0
@@ -52,14 +57,22 @@ func ExportMarkdown(reports []ScanReport, path string) error {
 	}
 	b.WriteString("\n")
 
-	// Detalle por objetivo
-	for _, r := range reports {
-		b.WriteString(fmt.Sprintf("## %s\n\n", r.Target))
+	if len(down) > 0 {
+		b.WriteString(fmt.Sprintf("Sin respuesta al descubrimiento (%d): ", len(down)))
+		if len(down) <= 20 {
+			b.WriteString(strings.Join(down, ", "))
+		} else {
+			b.WriteString(strings.Join(down[:20], ", ") + fmt.Sprintf(" … y %d más", len(down)-20))
+		}
+		b.WriteString(". Reintentar con `-Pn` si se sabe que están activos.\n\n")
+	}
 
+	// Detalle por objetivo (solo los que respondieron)
+	for _, r := range reports {
 		if !r.HostAlive {
-			b.WriteString("El host no respondió al descubrimiento. Reintentar con `-Pn` si se sabe que está activo.\n\n")
 			continue
 		}
+		b.WriteString(fmt.Sprintf("## %s\n\n", r.Target))
 
 		b.WriteString(fmt.Sprintf("Inicio: %s · Duración: %s\n\n", r.StartTime.Format("2006-01-02 15:04:05"), r.Duration))
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,8 +58,8 @@ func RunScan(ctx context.Context, cfg *Config, ports []int) ScanReport {
 	var scanned int64
 	var openCount int64
 
-	var limiter <-chan time.Time
-	if cfg.RateLimit > 0 {
+	limiter := cfg.sharedLimiter
+	if limiter == nil && cfg.RateLimit > 0 {
 		interval := time.Second / time.Duration(cfg.RateLimit)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -66,20 +67,22 @@ func RunScan(ctx context.Context, cfg *Config, ports []int) ScanReport {
 	}
 
 	done := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(150 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				n := atomic.LoadInt64(&scanned)
-				o := atomic.LoadInt64(&openCount)
-				fmt.Print(renderProgressBar(int(n), total, o))
-			case <-done:
-				return
+	if !cfg.Quiet {
+		go func() {
+			ticker := time.NewTicker(150 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					n := atomic.LoadInt64(&scanned)
+					o := atomic.LoadInt64(&openCount)
+					fmt.Print(renderProgressBar(int(n), total, o))
+				case <-done:
+					return
+				}
 			}
-		}
-	}()
+		}()
+	}
 
 	for i := 0; i < cfg.Workers; i++ {
 		wg.Add(1)
@@ -134,8 +137,12 @@ func RunScan(ctx context.Context, cfg *Config, ports []int) ScanReport {
 		atomic.AddInt64(&openCount, 1)
 	}
 
-	fmt.Print(renderProgressBar(total, total, atomic.LoadInt64(&openCount)))
-	fmt.Println()
+	if !cfg.Quiet {
+		fmt.Print(renderProgressBar(total, total, atomic.LoadInt64(&openCount)))
+		fmt.Println()
+	}
+
+	sort.Slice(open, func(i, j int) bool { return open[i].Port < open[j].Port })
 
 	return ScanReport{
 		Target:      cfg.Target,

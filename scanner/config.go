@@ -30,6 +30,31 @@ type Config struct {
 	Watch         time.Duration // --watch
 	WatchDir      string        // --watch-dir
 	ConfigPath    string        // --config
+	HostWorkers   int           // -hw
+
+	// Quiet desactiva la barra de progreso por host (la usa el escaneo de
+	// varios hosts en paralelo, que muestra un progreso global).
+	Quiet bool
+
+	// sharedLimiter, si no es nil, reemplaza al limitador propio de cada
+	// RunScan, para que --rate sea un límite global aunque se escaneen
+	// varios hosts a la vez.
+	sharedLimiter <-chan time.Time
+}
+
+// EnableSharedRateLimit crea un único limitador de --rate para todos los
+// escaneos que usen esta Config (o copias de ella). Devuelve la función
+// que lo detiene. Si --rate es 0 no hace nada.
+func (c *Config) EnableSharedRateLimit() (stop func()) {
+	if c.RateLimit <= 0 {
+		return func() {}
+	}
+	ticker := time.NewTicker(time.Second / time.Duration(c.RateLimit))
+	c.sharedLimiter = ticker.C
+	return func() {
+		ticker.Stop()
+		c.sharedLimiter = nil
+	}
 }
 
 func ParseFlags() *Config {
@@ -68,6 +93,7 @@ func ParseFlags() *Config {
 	flag.DurationVar(&cfg.Watch, "watch", 0, "Continuous monitoring: re-scan every interval (e.g. 30m, 6h) and only report changes")
 	flag.StringVar(&cfg.WatchDir, "watch-dir", "falken-snapshots", "Directory where --watch stores one JSON snapshot per cycle")
 	flag.StringVar(&cfg.ConfigPath, "config", "", "Config file with default options (key = value). Defaults to ~/.falken.conf if it exists")
+	flag.IntVar(&cfg.HostWorkers, "hw", 5, "Hosts scanned in parallel when there are several targets (CIDR or -tL). Total sockets ≈ hw × workers")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Uso: %s -t <target> -p <ports> [opciones]\n\n", os.Args[0])
@@ -93,6 +119,13 @@ func ParseFlags() *Config {
 			fmt.Fprintf(os.Stderr, "[-] %v\n", err)
 			os.Exit(1)
 		}
+	}
+
+	if cfg.Workers < 1 {
+		cfg.Workers = 1
+	}
+	if cfg.HostWorkers < 1 {
+		cfg.HostWorkers = 1
 	}
 
 	diffMode := cfg.DiffOld != "" && cfg.DiffNew != ""

@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/J3anP/falken/scanner"
@@ -64,23 +65,140 @@ func main() {
 	}
 }
 
-// scanAll corre el pipeline completo sobre cada objetivo, saltando los que
-// estén fuera de scope. Con verbose=false no imprime los reportes por
-// objetivo (lo usa el modo --watch a partir del segundo ciclo).
-func scanAll(ctx context.Context, cfg *scanner.Config, targets []string, ports []int, scope *scanner.Scope, verbose bool) []scanner.ScanReport {
-	var reports []scanner.ScanReport
+// targetOutcome es lo que produce el pipeline de un objetivo: el reporte y
+// el WAF detectado (que no forma parte del JSON).
+type targetOutcome struct {
+	report scanner.ScanReport
+	waf    string
+	done   bool
+}
 
+// scanAll corre el pipeline completo sobre cada objetivo, saltando los que
+// estén fuera de scope. Con un solo objetivo (o -hw 1) escanea en serie con
+// la salida detallada de siempre; con varios, escanea -hw hosts a la vez y
+// muestra un progreso global más los resultados de los hosts activos.
+// Con verbose=false no imprime resultados (modo --watch tras el 1er ciclo).
+func scanAll(ctx context.Context, cfg *scanner.Config, targets []string, ports []int, scope *scanner.Scope, verbose bool) []scanner.ScanReport {
+	var inScope []string
 	for _, target := range targets {
 		if scope != nil && !scope.Allows(target) {
 			scanner.LogError("Objetivo fuera de scope, se omite: %s", target)
 			continue
 		}
+		inScope = append(inScope, target)
+	}
+	if len(inScope) == 0 {
+		return nil
+	}
 
-		report := runTargetPipeline(ctx, cfg, target, ports, verbose)
-		reports = append(reports, report)
+	stopRate := cfg.EnableSharedRateLimit()
+	defer stopRate()
+
+	if len(inScope) == 1 || cfg.HostWorkers <= 1 {
+		return scanSequential(ctx, cfg, inScope, ports, verbose)
+	}
+	return scanParallel(ctx, cfg, inScope, ports, verbose)
+}
+
+func scanSequential(ctx context.Context, cfg *scanner.Config, targets []string, ports []int, verbose bool) []scanner.ScanReport {
+	var reports []scanner.ScanReport
+
+	for _, target := range targets {
+		if verbose {
+			targetCfg := *cfg
+			targetCfg.Target = target
+			printScanInfo(&targetCfg, ports)
+			if cfg.Passive {
+				scanner.LogInfo("Reconocimiento pasivo (crt.sh, DNS, WHOIS, favicon, headers)...")
+			}
+			if !cfg.SkipDiscovery {
+				scanner.LogInfo("Verificando host...")
+			}
+		}
+
+		o := runTarget(ctx, cfg, target, ports)
+		reports = append(reports, o.report)
+
+		if verbose {
+			if o.report.HostAlive {
+				printTargetResult(o, len(ports), cfg.WAFDetect)
+			} else {
+				scanner.LogError("Host no responde (usa -Pn para forzar el escaneo): %s", target)
+			}
+		}
 
 		if ctx.Err() != nil {
 			break
+		}
+	}
+	return reports
+}
+
+func scanParallel(ctx context.Context, cfg *scanner.Config, targets []string, ports []int, verbose bool) []scanner.ScanReport {
+	hostCfg := *cfg
+	hostCfg.Quiet = true
+
+	total := len(targets)
+	if verbose {
+		printMultiScanInfo(cfg, total, ports)
+	}
+
+	outcomes := make([]targetOutcome, total)
+	sem := make(chan struct{}, cfg.HostWorkers)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	finished, alive := 0, 0
+
+	progress := func() {
+		fmt.Printf("\r\033[K[hosts] %d/%d completados  %d activos", finished, total, alive)
+	}
+
+dispatch:
+	for i, target := range targets {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break dispatch
+		}
+
+		wg.Add(1)
+		go func(i int, target string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			o := runTarget(ctx, &hostCfg, target, ports)
+			o.done = true
+
+			mu.Lock()
+			defer mu.Unlock()
+			outcomes[i] = o
+			finished++
+			if o.report.HostAlive {
+				alive++
+				if verbose {
+					fmt.Print("\r\033[K")
+					printTargetResult(o, len(ports), cfg.WAFDetect)
+				}
+			}
+			if verbose {
+				progress()
+			}
+		}(i, target)
+	}
+	wg.Wait()
+
+	if verbose {
+		fmt.Println()
+		if ctx.Err() != nil {
+			scanner.LogError("Escaneo interrumpido: %d/%d hosts completados", finished, total)
+		}
+		scanner.LogSuccess("%d de %d hosts respondieron", alive, finished)
+	}
+
+	reports := make([]scanner.ScanReport, 0, finished)
+	for _, o := range outcomes {
+		if o.done {
+			reports = append(reports, o.report)
 		}
 	}
 	return reports
@@ -150,7 +268,11 @@ func runWatch(ctx context.Context, cfg *scanner.Config, targets []string, ports 
 
 		for _, r := range reports {
 			if !r.HostAlive {
-				scanner.LogError("[%s] %s no respondió en este ciclo; se mantiene la referencia anterior", stamp, r.Target)
+				// Solo avisamos si antes respondía; en un /24 la mayoría de
+				// IPs nunca responden y sería puro ruido.
+				if _, known := previous[r.Target]; known {
+					scanner.LogError("[%s] %s no respondió en este ciclo; se mantiene la referencia anterior", stamp, r.Target)
+				}
 				continue
 			}
 
@@ -223,19 +345,14 @@ func resolveTargets(cfg *scanner.Config) ([]string, error) {
 	return targets, nil
 }
 
-// runTargetPipeline corre todo el pipeline (passive recon, WAF, scan,
-// reporte por terminal) para un único objetivo.
-func runTargetPipeline(ctx context.Context, cfg *scanner.Config, target string, ports []int, verbose bool) scanner.ScanReport {
+// runTarget corre el pipeline (passive recon, WAF, scan) para un único
+// objetivo, sin imprimir nada: así se puede llamar desde varias goroutines.
+func runTarget(ctx context.Context, cfg *scanner.Config, target string, ports []int) targetOutcome {
 	targetCfg := *cfg
 	targetCfg.Target = target
 
-	if verbose {
-		printScanInfo(&targetCfg, ports)
-	}
-
 	var passiveReport *scanner.PassiveReport
 	if cfg.Passive {
-		scanner.LogInfo("Reconocimiento pasivo (crt.sh, DNS, WHOIS, favicon, headers)...")
 		pr := scanner.RunPassiveRecon(ctx, target, cfg.Timeout)
 		passiveReport = &pr
 	}
@@ -248,28 +365,34 @@ func runTargetPipeline(ctx context.Context, cfg *scanner.Config, target string, 
 		}
 	}
 
-	if verbose && !cfg.SkipDiscovery {
-		scanner.LogInfo("Verificando host...")
-	}
-
 	report := scanner.RunScan(ctx, &targetCfg, ports)
 	report.Passive = passiveReport
 
-	if !report.HostAlive {
-		if verbose {
-			scanner.LogError("Host no responde (usa -Pn para forzar el escaneo): %s", target)
-		}
-		return report
+	return targetOutcome{report: report, waf: wafResult}
+}
+
+// printTargetResult imprime el resultado de un host que respondió.
+func printTargetResult(o targetOutcome, portsScanned int, wafRequested bool) {
+	if o.report.Passive != nil {
+		printPassiveReport(*o.report.Passive)
+	}
+	printFinalReport(o.report, portsScanned, wafRequested, o.waf)
+}
+
+func printMultiScanInfo(cfg *scanner.Config, hosts int, ports []int) {
+	mode := "TCP"
+	if cfg.UDP {
+		mode = "UDP"
 	}
 
-	if verbose {
-		if passiveReport != nil {
-			printPassiveReport(*passiveReport)
-		}
-		printFinalReport(report, len(ports), cfg.WAFDetect, wafResult)
+	fmt.Printf("  Objetivos  %d hosts (%d en paralelo)\n", hosts, cfg.HostWorkers)
+	fmt.Printf("  Puertos    %s\n", scanner.DescribePorts(cfg.PortsRaw, len(ports)))
+	fmt.Printf("  Workers    %d por host\n", cfg.Workers)
+	fmt.Printf("  Modo       %s\n", mode)
+	if cfg.RateLimit > 0 {
+		fmt.Printf("  Rate limit %d conexiones/seg (global)\n", cfg.RateLimit)
 	}
-
-	return report
+	fmt.Println()
 }
 
 // exportReports escribe un único reporte si solo hubo un objetivo, o un

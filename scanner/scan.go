@@ -46,7 +46,7 @@ func RunScan(ctx context.Context, cfg *Config, ports []int) ScanReport {
 		if !alive {
 			return ScanReport{
 				Target: cfg.Target, HostAlive: false,
-				StartTime: start, Duration: time.Since(start).String(),
+				StartTime: start, Duration: time.Since(start).Round(time.Millisecond).String(),
 			}
 		}
 	}
@@ -148,7 +148,7 @@ func RunScan(ctx context.Context, cfg *Config, ports []int) ScanReport {
 		Target:      cfg.Target,
 		HostAlive:   true,
 		StartTime:   start,
-		Duration:    time.Since(start).String(),
+		Duration:    time.Since(start).Round(time.Millisecond).String(),
 		Interrupted: ctx.Err() != nil,
 		OpenPorts:   open,
 	}
@@ -171,10 +171,38 @@ func scanPortTCP(ctx context.Context, target string, port int, timeoutMs int, gr
 	res := Result{Port: port, State: "open"}
 	if grabBanner {
 		res.Service = GrabBanner(ctx, target, port, timeoutMs)
-		res.CVEHints = CorrelateCVEs(res.Service)
 	}
-	if webTriage {
+	// Con -wt siempre se sondea HTTP. Con -sV también, si el banner no dice
+	// nada útil (servicio callado, solo la línea de estado HTTP o el
+	// certificado TLS): la versión de un servidor web está en sus headers.
+	// La sonda automática usa la mitad del tiempo de -wt (ProbeWeb lo
+	// duplica) para no demorar demasiado en puertos callados que no son web.
+	switch {
+	case webTriage:
 		res.WebInfo = ProbeWeb(ctx, target, port, timeoutMs)
+	case grabBanner && needsHTTPProbe(port, res.Service):
+		res.WebInfo = ProbeWeb(ctx, target, port, (timeoutMs+1)/2)
+	}
+	if grabBanner {
+		if res.WebInfo != nil && res.WebInfo.Server != "" && (res.Service == "" || strings.HasPrefix(res.Service, "HTTP/")) {
+			res.Service = res.WebInfo.Scheme + " · " + res.WebInfo.Server
+		}
+		res.CVEHints = CorrelateCVEs(append([]string{res.Service}, res.WebInfo.VersionEvidence()...)...)
 	}
 	results <- res
+}
+
+// silentNonHTTP son puertos de servicios que no hablan primero y que no
+// son HTTP: sondearlos con HTTP solo agregaría esperas.
+var silentNonHTTP = map[int]bool{
+	53: true, 88: true, 111: true, 135: true, 139: true, 389: true, 445: true,
+	1433: true, 1521: true, 2049: true, 3389: true, 5432: true, 5900: true,
+	6379: true, 11211: true, 27017: true,
+}
+
+func needsHTTPProbe(port int, banner string) bool {
+	if silentNonHTTP[port] {
+		return false
+	}
+	return banner == "" || strings.HasPrefix(banner, "HTTP/") || strings.HasPrefix(banner, "TLS cert:")
 }

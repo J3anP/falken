@@ -25,7 +25,8 @@ Está escrito en Go usando solo la librería estándar. El resultado es un ejecu
 - Descubrimiento de hosts sin ICMP ni privilegios.
 - Banner grabbing, incluido el certificado TLS.
 - Correlación de versiones con CVEs del NVD, con severidad, puntaje CVSS y marca de explotación activa (CISA KEV).
-- Triage web: código HTTP, header `Server` y título de cada servicio web.
+- Nivel de confianza por coincidencia: descarta los CVEs que Debian y Ubuntu ya parchearon sin cambiar la versión.
+- Triage web: código HTTP, headers que delatan versiones, generador del CMS y título de cada servicio web.
 - Detección de WAF y CDN.
 - Recon pasivo: subdominios por Certificate Transparency, DNS, WHOIS, hash de favicon y headers de seguridad.
 - Control de alcance: los objetivos fuera del scope autorizado no se tocan.
@@ -70,10 +71,12 @@ falken -t 10.10.0.5 -p 21,22,80,443,3306 -sV -wt
   Duración    1.207s
 --------------------------------------------------
   21      open   220 (vsFTPd 2.3.4)
-           ⚠ CVE-2011-2523 — Backdoor en el paquete distribuido de vsftpd 2.3.4 (abre una shell en el puerto 6200)
+           ⚠ CVE-2011-2523 (confianza alta) — Backdoor en el paquete distribuido de vsftpd 2.3.4 (abre una shell en el puerto 6200)
   22      open   SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6
-           ⚠ CVE-2024-6387 — regreSSHion: ejecución remota sin autenticación en sshd sobre Linux con glibc. Las distros suelen parchear ...
-  80      open
+           ⚠ CVE-2024-6387 (confianza alta) — regreSSHion: ejecución remota sin autenticación en sshd sobre Linux con glibc...
+             ↳ paquete de Ubuntu 8.9p1-3ubuntu0.6 anterior al parche 8.9p1-3ubuntu0.10
+  80      open   http · Apache/2.4.49 (Unix)
+           ⚠ CVE-2021-41773, CVE-2021-42013 (confianza alta) — Path traversal; ejecución remota si mod_cgi está habilitado
            web: http 200  Server: Apache/2.4.49 (Unix)  — "Intranet - Login"
 --------------------------------------------------
 ```
@@ -152,8 +155,8 @@ Go acepta cada opción con uno o dos guiones (`-report` o `--report`).
 
 | Opción | Descripción |
 |---|---|
-| `-sV` | Banner de cada servicio, certificado TLS y correlación con CVEs |
-| `-wt` | Triage web: código HTTP, header `Server` y título de la página |
+| `-sV` | Banner de cada servicio, certificado TLS, versión en headers HTTP y correlación con CVEs |
+| `-wt` | Triage web en todos los puertos: código HTTP, `Server`, `X-Powered-By`, generador del CMS y título |
 | `-waf` | Detección de WAF/CDN: Cloudflare, Akamai, AWS CloudFront, Imperva, F5 BIG-IP, Sucuri, Barracuda, FortiWeb, ModSecurity |
 | `-passive` | Subdominios (crt.sh), registros DNS, WHOIS, hash de favicon y headers de seguridad |
 
@@ -213,10 +216,32 @@ scope-file = /home/kali/engagements/acme/scope.txt
 
 ## Correlación de CVEs
 
-Con `-sV`, Falken extrae el producto y la versión de cada banner y los compara con una base de firmas generada desde el [NVD](https://nvd.nist.gov/). La base cubre productos que suelen anunciar su versión en el banner: OpenSSH, Dropbear, Apache, Tomcat, nginx, IIS, lighttpd, PHP, OpenSSL, Exim, ProFTPD, vsftpd y Samba.
+Con `-sV`, Falken extrae el producto y la versión de cada servicio y los compara con una base de firmas generada desde el [NVD](https://nvd.nist.gov/). La base cubre productos que suelen anunciar su versión: OpenSSH, Dropbear, Apache, Tomcat, nginx, IIS, lighttpd, PHP, OpenSSL, Exim, ProFTPD, vsftpd y Samba.
+
+La versión se busca en varias fuentes, no solo en la primera línea del banner:
+
+| Fuente | Ejemplo |
+|---|---|
+| Saludo del servicio | `SSH-2.0-OpenSSH_9.6p1`, `220 (vsFTPd 2.3.4)` |
+| Header `Server` | `Apache/2.4.49 (Unix)` |
+| Headers `X-Powered-By` y `X-AspNet-Version` | `PHP/8.1.2-1ubuntu2.14` |
+| `<meta name="generator">` de la página | `WordPress 6.4.2` |
+
+Si un puerto no envía banner, devuelve solo la línea de estado HTTP o un certificado TLS, Falken lo sondea por HTTP(S) aunque no se haya pedido `-wt`. Así detecta servidores web en puertos no estándar.
+
+Cada coincidencia lleva un nivel de confianza:
+
+| Confianza | Cuándo | Ejemplo |
+|---|---|---|
+| Alta | Compilación oficial, o paquete de Debian/Ubuntu anterior al parche | `Apache/2.4.49 (Unix)`, `OpenSSH_8.9p1 Ubuntu-3ubuntu0.6` |
+| Media | Paquete de Debian/Ubuntu sin datos de parche para esa versión | `OpenSSH_9.3p1 Ubuntu-1ubuntu3` |
+| Baja | Versión de distribución sin revisión visible: puede estar parcheada | `Apache/2.4.52 (Ubuntu)`, `Apache/2.4.6 (CentOS)` |
+| Descartado | La revisión del paquete ya incluye el parche | `OpenSSH_8.9p1 Ubuntu-3ubuntu0.10` |
+
+Debian y Ubuntu corrigen los CVEs sin cambiar la versión original, pero algunos servicios (OpenSSH, PHP) muestran la revisión del paquete. Falken la compara, con el mismo algoritmo que `dpkg`, contra la revisión que corrige cada CVE según los avisos de seguridad de Ubuntu y el Debian Security Tracker. Los descartados se resumen en una línea en la terminal y se detallan aparte en el informe.
 
 - Las versiones se comparan numéricamente y respetan sufijos: `ProFTPD 1.3.5a` no coincide con una firma de `1.3.5`, y `OpenSSL 1.0.1g` no coincide con Heartbleed.
-- Las vulnerabilidades del catálogo [KEV de CISA](https://www.cisa.gov/known-exploited-vulnerabilities-catalog), es decir, las explotadas activamente, aparecen primero y marcadas.
+- Dentro de cada nivel de confianza, las vulnerabilidades del catálogo [KEV de CISA](https://www.cisa.gov/known-exploited-vulnerabilities-catalog), es decir, las explotadas activamente, aparecen primero y marcadas.
 - La terminal muestra las tres más relevantes por puerto; el JSON y el informe las incluyen todas.
 
 ### Actualizar las firmas
@@ -253,14 +278,21 @@ falken -t 10.0.0.5 -p top-100 -sV -cve-file mis-firmas.json
 | `cves` | Identificadores CVE |
 | `note` | Descripción breve |
 | `severity`, `score`, `kev` | Opcionales: severidad, puntaje CVSS y si figura en CISA KEV |
+| `fixed` | Opcional: por distribución (`debian`, `ubuntu`), las versiones de paquete que corrigen el CVE, sin epoch (`"8.9p1-3ubuntu0.10"`) |
 
 ### Limitaciones
 
-La correlación se basa en la versión que anuncia el banner, por lo que sirve para priorizar, no para confirmar. Muchas distribuciones aplican parches sin cambiar el número de versión: un `OpenSSH_8.9p1 Ubuntu` puede estar corregido. Cada coincidencia debe validarse antes de reportarse como hallazgo, y la ausencia de coincidencias no implica que el servicio sea seguro. Para un análisis de vulnerabilidades completo, usa herramientas como nuclei, Nessus u OpenVAS.
+La correlación se basa en la versión que anuncia el servicio, por lo que sirve para priorizar, no para confirmar.
+
+- Los descartes por parche solo funcionan cuando el servicio muestra la revisión del paquete de Debian o Ubuntu. Apache y nginx no la muestran, y Red Hat, CentOS o Rocky tampoco: esas coincidencias quedan en confianza baja.
+- Un servicio que oculta su versión (`ServerTokens Prod`, `server_tokens off`) no genera coincidencias.
+- La ausencia de coincidencias no implica que el servicio sea seguro.
+
+Cada coincidencia debe validarse antes de reportarse como hallazgo. Para confirmar, usa herramientas como nuclei, Nessus u OpenVAS; la única forma de eliminar por completo el problema de los parches es un escaneo autenticado que lea los paquetes instalados.
 
 ## Mantenimiento de la base de firmas
 
-`scanner/signatures.json` se genera automáticamente y no se edita a mano. Lo produce `cmd/gensigs` a partir de la API del NVD y de las firmas curadas en `scanner/signatures_manual.json`.
+`scanner/signatures.json` se genera automáticamente y no se edita a mano. Lo produce `cmd/gensigs` a partir de la API del NVD y de las firmas curadas en `scanner/signatures_manual.json`, y le agrega las revisiones de paquete que corrigen cada CVE de OpenSSH y PHP según los [avisos de Ubuntu](https://github.com/canonical/ubuntu-security-notices) y el [Debian Security Tracker](https://security-tracker.debian.org/tracker/).
 
 ```bash
 go run ./cmd/gensigs
@@ -271,8 +303,9 @@ go run ./cmd/gensigs
 | `-min-severity` | Severidad mínima a incluir: `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` | `HIGH` |
 | `-products` | Limitar a ciertos productos (`openssh,apache`) | todos |
 | `-api-key` | Clave de la API del NVD; también se lee de `NVD_API_KEY` | |
+| `-no-distro` | No descargar los datos de parches de Debian/Ubuntu | |
 
-Si no hay CVEs nuevos, el archivo no se reescribe. Las firmas manuales tienen prioridad sobre las del NVD para el mismo CVE, y el generador les agrega severidad, puntaje y marca KEV. Los CVEs que el NVD todavía no analizó no traen rangos de versiones y no se incluyen hasta que lo hace; los casos urgentes se pueden agregar a mano.
+Si no hay CVEs nuevos, el archivo no se reescribe. Si los avisos de Debian o Ubuntu no responden, el generador avisa y continúa: esas coincidencias quedan en confianza media hasta la siguiente ejecución. Las firmas manuales tienen prioridad sobre las del NVD para el mismo CVE, y el generador les agrega severidad, puntaje y marca KEV. Los CVEs que el NVD todavía no analizó no traen rangos de versiones y no se incluyen hasta que lo hace; los casos urgentes se pueden agregar a mano.
 
 ### Clave de la API del NVD
 
@@ -300,13 +333,14 @@ El workflow [`update-signatures.yml`](.github/workflows/update-signatures.yml) r
 ```text
 falken/
 ├── main.go                  Línea de comandos y orquestación
-├── cmd/gensigs/             Generador de la base de firmas desde el NVD
+├── cmd/gensigs/             Generador de la base de firmas (NVD, Debian, Ubuntu)
 ├── scanner/
 │   ├── scan.go, udp.go      Escaneo TCP y UDP
 │   ├── discovery.go         Descubrimiento de hosts
 │   ├── banner.go, tls.go    Banners y certificados
 │   ├── webtriage.go, waf.go Triage web y detección de WAF
 │   ├── cve.go               Correlación de CVEs
+│   ├── confidence.go        Confianza y parches de Debian/Ubuntu
 │   ├── signatures*.json     Base de firmas
 │   ├── passive.go, ...      Reconocimiento pasivo
 │   ├── scope.go, targets.go Alcance y objetivos

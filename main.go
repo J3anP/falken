@@ -110,13 +110,24 @@ func printCVEInfo(cfg *scanner.Config) {
 // terminal; el detalle completo va en --report y -o.
 const maxHintsTerminal = 3
 
-// printCVEHints muestra los CVEs más relevantes de un puerto: primero los
-// explotados activamente (KEV) y luego por puntaje, como los ordena
-// CorrelateCVEs.
+// printCVEHints muestra los CVEs más relevantes de un puerto en el orden
+// de CorrelateCVEs (confianza, KEV, puntaje). Los descartados por parche
+// de la distribución se resumen en una línea.
 func printCVEHints(hints []scanner.CVEMatch) {
-	for i, h := range hints {
+	var active, discarded []scanner.CVEMatch
+	for _, h := range hints {
+		if h.Discarded() {
+			discarded = append(discarded, h)
+		} else {
+			active = append(active, h)
+		}
+	}
+
+	notes := map[string]bool{}
+	var noteOrder []string
+	for i, h := range active {
 		if i == maxHintsTerminal {
-			fmt.Printf("           … y %d CVE(s) más (detalle completo con --report o -o)\n", len(hints)-maxHintsTerminal)
+			fmt.Printf("           … y %d CVE(s) más (detalle completo con --report o -o)\n", len(active)-maxHintsTerminal)
 			break
 		}
 		tag := ""
@@ -126,12 +137,43 @@ func printCVEHints(hints []scanner.CVEMatch) {
 		if h.KEV {
 			tag += " [KEV: explotada activamente]"
 		}
+		if h.Confidence != "" {
+			tag += " (confianza " + h.Confidence + ")"
+		}
 		note := h.Note
-		if r := []rune(note); len(r) > 110 {
-			note = string(r[:107]) + "..."
+		if r := []rune(note); len(r) > 100 {
+			note = string(r[:97]) + "..."
 		}
 		fmt.Printf("           ⚠ %s%s — %s\n", strings.Join(h.CVEIDs, ", "), tag, note)
+		if h.Reason != "" && !notes[h.Reason] {
+			notes[h.Reason] = true
+			noteOrder = append(noteOrder, h.Reason)
+		}
 	}
+	for _, n := range noteOrder {
+		fmt.Printf("             ↳ %s\n", n)
+	}
+	if len(discarded) > 0 {
+		fmt.Printf("           ✓ %d CVE(s) descartado(s): %s\n", len(discarded), discardSummary(discarded))
+	}
+}
+
+// discardSummary resume por qué se descartaron: "parcheados por Ubuntu".
+func discardSummary(d []scanner.CVEMatch) string {
+	distros := map[string]bool{}
+	var names []string
+	for _, h := range d {
+		for _, n := range []string{"Ubuntu", "Debian"} {
+			if strings.Contains(h.Reason, n) && !distros[n] {
+				distros[n] = true
+				names = append(names, n)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return "parcheados por la distribución"
+	}
+	return "parcheados por " + strings.Join(names, " y ") + " (detalle con --report o -o)"
 }
 
 // targetOutcome es lo que produce el pipeline de un objetivo: el reporte y
@@ -636,6 +678,12 @@ func printFinalReport(report scanner.ScanReport, portsScanned int, wafRequested 
 				line := fmt.Sprintf("           web: %s %d", r.WebInfo.Scheme, r.WebInfo.StatusCode)
 				if r.WebInfo.Server != "" {
 					line += fmt.Sprintf("  Server: %s", r.WebInfo.Server)
+				}
+				if r.WebInfo.PoweredBy != "" {
+					line += fmt.Sprintf("  X-Powered-By: %s", r.WebInfo.PoweredBy)
+				}
+				if r.WebInfo.Generator != "" {
+					line += fmt.Sprintf("  Generator: %s", r.WebInfo.Generator)
 				}
 				if r.WebInfo.Title != "" {
 					line += fmt.Sprintf("  — %q", r.WebInfo.Title)

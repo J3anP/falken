@@ -1,6 +1,7 @@
 // gensigs genera scanner/signatures.json a partir de la API 2.0 del NVD
 // (National Vulnerability Database del NIST) más las firmas curadas a mano
-// de scanner/signatures_manual.json.
+// de scanner/signatures_manual.json, y le agrega las versiones de paquete
+// de Debian/Ubuntu que corrigen cada CVE (ver distro.go).
 //
 // Uso, desde la raíz del repo:
 //
@@ -72,6 +73,10 @@ type config struct {
 	retryDelay  time.Duration // espera base entre reintentos
 	today       string
 	log         io.Writer
+
+	// Datos de parches de las distribuciones; vacío = no se consultan.
+	ubuntuOSV     string
+	debianTracker string
 }
 
 func main() {
@@ -89,7 +94,14 @@ func main() {
 	flag.StringVar(&cfg.manualPath, "manual", "scanner/signatures_manual.json", "Firmas curadas a mano que se mezclan con las del NVD")
 	flag.StringVar(&cfg.outPath, "out", "scanner/signatures.json", "Archivo de salida")
 	flag.StringVar(&only, "products", "", "Solo estos productos, separados por coma (ej. openssh,apache)")
+	flag.StringVar(&cfg.ubuntuOSV, "ubuntu-osv", defaultUbuntuOSV, "Avisos OSV de Ubuntu (versiones de paquete que corrigen cada CVE)")
+	flag.StringVar(&cfg.debianTracker, "debian-tracker", defaultDebianTracker, "JSON del Debian Security Tracker")
+	noDistro := flag.Bool("no-distro", false, "No descargar los datos de parches de Debian/Ubuntu")
 	flag.Parse()
+
+	if *noDistro {
+		cfg.ubuntuOSV, cfg.debianTracker = "", ""
+	}
 
 	cfg.minSeverity = strings.ToUpper(cfg.minSeverity)
 	if severityRank[cfg.minSeverity] == 0 {
@@ -189,10 +201,18 @@ func run(ctx context.Context, cfg config) (bool, error) {
 
 	out := merge(manual.Signatures, generated, nvdInfo)
 
+	withFixes := 0
+	if cfg.ubuntuOSV != "" || cfg.debianTracker != "" {
+		withFixes = applyFixes(out, fetchDistroFixes(ctx, cfg, out))
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+	}
+
 	file := scanner.SignatureFile{
 		Format:     scanner.SupportedFormat,
 		Updated:    cfg.today,
-		Notice:     fmt.Sprintf("Generado por cmd/gensigs desde el NVD (severidad %s o más) + signatures_manual.json. No editar a mano: edita signatures_manual.json y vuelve a generar.", cfg.minSeverity),
+		Notice:     fmt.Sprintf("Generado por cmd/gensigs desde el NVD (severidad %s o más) + signatures_manual.json + parches de Debian/Ubuntu. No editar a mano: edita signatures_manual.json y vuelve a generar.", cfg.minSeverity),
 		Signatures: out,
 	}
 
@@ -224,7 +244,7 @@ func run(ctx context.Context, cfg config) (bool, error) {
 		return false, err
 	}
 
-	fmt.Fprintf(cfg.log, "\n%d firmas escritas en %s (%d manuales + %d del NVD)\n", n, cfg.outPath, len(manual.Signatures), n-len(manual.Signatures))
+	fmt.Fprintf(cfg.log, "\n%d firmas escritas en %s (%d manuales + %d del NVD; %d con datos de parche de Debian/Ubuntu)\n", n, cfg.outPath, len(manual.Signatures), n-len(manual.Signatures), withFixes)
 	return true, nil
 }
 

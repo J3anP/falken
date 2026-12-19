@@ -19,17 +19,24 @@ func ExportMarkdown(reports []ScanReport, path string) error {
 	b.WriteString(fmt.Sprintf("Generado: %s\n\n", time.Now().Format("2006-01-02 15:04 MST")))
 
 	// Resumen ejecutivo
-	totalOpen, totalCVE, totalKEV, alive := 0, 0, 0, 0
+	totalOpen, totalCVE, totalKEV, totalHigh, totalDiscarded, alive := 0, 0, 0, 0, 0, 0
 	for _, r := range reports {
 		if r.HostAlive {
 			alive++
 		}
 		totalOpen += len(r.OpenPorts)
 		for _, p := range r.OpenPorts {
-			totalCVE += len(p.CVEHints)
 			for _, h := range p.CVEHints {
+				if h.Discarded() {
+					totalDiscarded++
+					continue
+				}
+				totalCVE++
 				if h.KEV {
 					totalKEV++
+				}
+				if h.Confidence == ConfidenceHigh {
+					totalHigh++
 				}
 			}
 		}
@@ -39,8 +46,14 @@ func ExportMarkdown(reports []ScanReport, path string) error {
 	b.WriteString(fmt.Sprintf("- Objetivos escaneados: **%d** (%d respondieron)\n", len(reports), alive))
 	b.WriteString(fmt.Sprintf("- Puertos abiertos en total: **%d**\n", totalOpen))
 	b.WriteString(fmt.Sprintf("- Coincidencias con CVEs conocidos: **%d**\n", totalCVE))
+	if totalCVE > 0 {
+		b.WriteString(fmt.Sprintf("- De ellas, con confianza alta: **%d**\n", totalHigh))
+	}
 	if totalKEV > 0 {
 		b.WriteString(fmt.Sprintf("- De ellas, explotadas activamente según el catálogo KEV de CISA: **%d**\n", totalKEV))
+	}
+	if totalDiscarded > 0 {
+		b.WriteString(fmt.Sprintf("- Descartadas porque la distribución ya aplicó el parche: %d\n", totalDiscarded))
 	}
 	b.WriteString("\n")
 
@@ -60,7 +73,11 @@ func ExportMarkdown(reports []ScanReport, path string) error {
 		}
 		cves := 0
 		for _, p := range r.OpenPorts {
-			cves += len(p.CVEHints)
+			for _, h := range p.CVEHints {
+				if !h.Discarded() {
+					cves++
+				}
+			}
 		}
 		b.WriteString(fmt.Sprintf("| %s | %s | %d | %d |\n", mdCell(r.Target), state, len(r.OpenPorts), cves))
 	}
@@ -99,9 +116,13 @@ func ExportMarkdown(reports []ScanReport, path string) error {
 			}
 			b.WriteString("\n")
 
-			var findings []string
+			var findings, discarded []string
 			for _, p := range ports {
 				for _, h := range p.CVEHints {
+					if h.Discarded() {
+						discarded = append(discarded, fmt.Sprintf("- Puerto %d — %s: %s", p.Port, strings.Join(h.CVEIDs, ", "), h.Reason))
+						continue
+					}
 					tag := ""
 					if h.Severity != "" {
 						tag = fmt.Sprintf(" (%s %.1f)", h.Severity, h.Score)
@@ -109,13 +130,25 @@ func ExportMarkdown(reports []ScanReport, path string) error {
 					if h.KEV {
 						tag += " **[explotada activamente — CISA KEV]**"
 					}
-					findings = append(findings, fmt.Sprintf("- **Puerto %d** — %s%s: %s", p.Port, strings.Join(h.CVEIDs, ", "), tag, h.Note))
+					line := fmt.Sprintf("- **Puerto %d** — %s%s · confianza %s: %s", p.Port, strings.Join(h.CVEIDs, ", "), tag, orDash(h.Confidence), h.Note)
+					if h.Reason != "" {
+						line += fmt.Sprintf("\n  - %s", h.Reason)
+					}
+					if h.Evidence != "" {
+						line += fmt.Sprintf("\n  - Evidencia: `%s`", strings.ReplaceAll(h.Evidence, "`", "'"))
+					}
+					findings = append(findings, line)
 				}
 			}
 			if len(findings) > 0 {
 				b.WriteString("### Posibles vulnerabilidades (por versión)\n\n")
 				b.WriteString(strings.Join(findings, "\n"))
-				b.WriteString("\n\n> Coincidencia por cadena de versión del banner; requiere validación manual antes de reportarse como hallazgo.\n\n")
+				b.WriteString("\n\n> Coincidencia por versión anunciada en el banner o en los headers; requiere validación manual antes de reportarse como hallazgo. Confianza alta: compilación oficial o paquete sin el parche. Baja: versión de distribución que puede tener el parche aplicado.\n\n")
+			}
+			if len(discarded) > 0 {
+				b.WriteString("### Descartadas por parche de la distribución\n\n")
+				b.WriteString(strings.Join(discarded, "\n"))
+				b.WriteString("\n\n")
 			}
 		}
 
@@ -173,13 +206,22 @@ func writePassiveSection(b *strings.Builder, pr *PassiveReport) {
 	}
 }
 
+func orDash(s string) string {
+	if s == "" {
+		return "—"
+	}
+	return s
+}
+
 func webSummary(w *WebInfo) string {
 	if w == nil {
 		return ""
 	}
 	s := fmt.Sprintf("%s %d", w.Scheme, w.StatusCode)
-	if w.Server != "" {
-		s += " · " + w.Server
+	for _, v := range []string{w.Server, w.PoweredBy, w.Generator} {
+		if v != "" {
+			s += " · " + v
+		}
 	}
 	if w.Title != "" {
 		s += " · \"" + w.Title + "\""

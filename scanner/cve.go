@@ -39,13 +39,22 @@ const SupportedFormat = 1
 const staleAfterDays = 90
 
 // CVEMatch es una coincidencia que se muestra en terminal, JSON e informe.
+// Confidence dice qué tan probable es que aplique (ver confidence.go) y
+// Reason por qué; Evidence es el texto donde se encontró la versión.
 type CVEMatch struct {
-	CVEIDs   []string `json:"cve_ids"`
-	Note     string   `json:"note"`
-	Severity string   `json:"severity,omitempty"`
-	Score    float64  `json:"score,omitempty"`
-	KEV      bool     `json:"kev,omitempty"`
+	CVEIDs     []string `json:"cve_ids"`
+	Note       string   `json:"note"`
+	Severity   string   `json:"severity,omitempty"`
+	Score      float64  `json:"score,omitempty"`
+	KEV        bool     `json:"kev,omitempty"`
+	Confidence string   `json:"confidence,omitempty"`
+	Reason     string   `json:"reason,omitempty"`
+	Evidence   string   `json:"evidence,omitempty"`
 }
+
+// Discarded indica si la coincidencia se descartó por un parche de la
+// distribución.
+func (m CVEMatch) Discarded() bool { return m.Confidence == ConfidenceDiscarded }
 
 // VersionRange es un rango de versiones afectadas. From y To son
 // inclusivos salvo que FromExcl/ToExcl digan lo contrario (así vienen del
@@ -67,6 +76,10 @@ type Signature struct {
 	Severity string         `json:"severity,omitempty"`
 	Score    float64        `json:"score,omitempty"`
 	KEV      bool           `json:"kev,omitempty"`
+	// Fixed: por distribución ("debian", "ubuntu"), las versiones de
+	// paquete que corrigen el CVE en cada versión del sistema, sin epoch
+	// (ej. "8.9p1-3ubuntu0.10"). Lo llena cmd/gensigs.
+	Fixed map[string][]string `json:"fixed,omitempty"`
 
 	re     *regexp.Regexp
 	ranges []compiledRange
@@ -182,6 +195,17 @@ func parseSignatures(data []byte) (SignatureFile, error) {
 		}
 		s.re = regexes[s.Product]
 
+		for d, list := range s.Fixed {
+			if distroNames[d] == "" {
+				return sf, fmt.Errorf("firma %d (%s): distribución desconocida en 'fixed': %q", i+1, s.Product, d)
+			}
+			for _, v := range list {
+				if strings.TrimSpace(v) == "" {
+					return sf, fmt.Errorf("firma %d (%s): versión vacía en 'fixed.%s'", i+1, s.Product, d)
+				}
+			}
+		}
+
 		for _, r := range s.Affected {
 			cr, err := compileRange(r)
 			if err != nil {
@@ -220,46 +244,61 @@ func compileRange(r VersionRange) (compiledRange, error) {
 	return cr, nil
 }
 
-// CorrelateCVEs busca, dentro de un banner ya detectado por -sV, productos
-// cuya versión cae en un rango con CVEs públicos. Devuelve primero las
-// del catálogo KEV de CISA (explotadas activamente) y luego por puntaje.
+// CorrelateCVEs busca, en las evidencias de un servicio (banner, headers
+// HTTP, metadatos de la página), productos cuya versión cae en un rango
+// con CVEs públicos, y le asigna a cada coincidencia un nivel de
+// confianza. Devuelve primero las de mayor confianza; dentro de cada
+// nivel, las del catálogo KEV de CISA y luego por puntaje. Las
+// descartadas por parche de la distribución van al final.
 // Que no haya coincidencia NO significa que el servicio no sea vulnerable.
-func CorrelateCVEs(banner string) []CVEMatch {
-	if banner == "" {
-		return nil
-	}
-	lower := strings.ToLower(banner)
-
-	// Las versiones encontradas por producto se calculan una sola vez:
-	// con cientos de firmas del mismo producto, esto evita repetir la
-	// misma búsqueda en el banner.
-	found := map[*regexp.Regexp][]version{}
+func CorrelateCVEs(evidence ...string) []CVEMatch {
 	seen := map[string]bool{}
 	var hits []CVEMatch
 
-	for _, sig := range activeSignatures {
-		versions, ok := found[sig.re]
-		if !ok {
-			for _, m := range sig.re.FindAllStringSubmatch(lower, -1) {
-				if v, ok := parseVersion(m[1]); ok {
-					versions = append(versions, v)
-				}
-			}
-			found[sig.re] = versions
-		}
-		if len(versions) == 0 || !sig.affects(versions) {
+	for _, ev := range evidence {
+		ev = strings.TrimSpace(ev)
+		if ev == "" {
 			continue
 		}
+		lower := strings.ToLower(ev)
+		marker := distroMarkerRe.MatchString(lower)
 
-		key := strings.Join(sig.CVEs, ",")
-		if seen[key] {
-			continue
+		// Las versiones encontradas por producto se calculan una sola vez:
+		// con cientos de firmas del mismo producto, esto evita repetir la
+		// misma búsqueda en el texto.
+		found := map[*regexp.Regexp][]versionHit{}
+
+		for _, sig := range activeSignatures {
+			versions, ok := found[sig.re]
+			if !ok {
+				versions = findVersions(sig.re, lower)
+				found[sig.re] = versions
+			}
+
+			for _, hit := range versions {
+				if !sig.affects(hit.v) {
+					continue
+				}
+				key := strings.Join(sig.CVEs, ",")
+				if seen[key] {
+					break
+				}
+				seen[key] = true
+				conf, reason := sig.assess(hit, marker)
+				hits = append(hits, CVEMatch{
+					CVEIDs: sig.CVEs, Note: sig.Note, Severity: sig.Severity, Score: sig.Score, KEV: sig.KEV,
+					Confidence: conf, Reason: reason, Evidence: ev,
+				})
+				break
+			}
 		}
-		seen[key] = true
-		hits = append(hits, CVEMatch{CVEIDs: sig.CVEs, Note: sig.Note, Severity: sig.Severity, Score: sig.Score, KEV: sig.KEV})
 	}
 
 	sort.SliceStable(hits, func(i, j int) bool {
+		ri, rj := confidenceRank(hits[i].Confidence), confidenceRank(hits[j].Confidence)
+		if ri != rj {
+			return ri < rj
+		}
 		if hits[i].KEV != hits[j].KEV {
 			return hits[i].KEV
 		}
@@ -268,12 +307,27 @@ func CorrelateCVEs(banner string) []CVEMatch {
 	return hits
 }
 
-func (s Signature) affects(versions []version) bool {
-	for _, v := range versions {
-		for _, r := range s.ranges {
-			if r.contains(v) {
-				return true
-			}
+// findVersions devuelve cada versión del producto que aparece en el texto,
+// con la revisión de paquete de Debian/Ubuntu si viene a continuación.
+func findVersions(re *regexp.Regexp, lower string) []versionHit {
+	var out []versionHit
+	for _, idx := range re.FindAllStringSubmatchIndex(lower, -1) {
+		raw := lower[idx[2]:idx[3]]
+		v, ok := parseVersion(raw)
+		if !ok {
+			continue
+		}
+		hit := versionHit{v: v}
+		hit.distro, hit.pkg = parseDistroRevision(raw, lower[idx[3]:])
+		out = append(out, hit)
+	}
+	return out
+}
+
+func (s Signature) affects(v version) bool {
+	for _, r := range s.ranges {
+		if r.contains(v) {
+			return true
 		}
 	}
 	return false

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,47 +21,82 @@ import (
 // con las firmas que tenía al compilarse. --update-cves descarga una
 // versión más nueva desde el repo sin tener que recompilar.
 //
+// Ese archivo lo genera cmd/gensigs (NVD + signatures_manual.json): no se
+// edita a mano.
+//
 //go:embed signatures.json
 var embeddedSignatures []byte
 
 // DefaultCVESource es de donde --update-cves descarga las firmas.
 const DefaultCVESource = "https://raw.githubusercontent.com/J3anP/falken/main/scanner/signatures.json"
 
-// supportedFormat es la versión del formato de signatures.json que
+// SupportedFormat es la versión del formato de signatures.json que
 // entiende este binario. Si el archivo remoto usa uno más nuevo, hay que
 // actualizar Falken.
-const supportedFormat = 1
+const SupportedFormat = 1
 
 // staleAfterDays: a partir de esta antigüedad se sugiere --update-cves.
 const staleAfterDays = 90
 
-// CVEMatch es la forma que se expone hacia afuera (JSON, terminal).
+// CVEMatch es una coincidencia que se muestra en terminal, JSON e informe.
 type CVEMatch struct {
-	CVEIDs []string `json:"cve_ids"`
-	Note   string   `json:"note"`
+	CVEIDs   []string `json:"cve_ids"`
+	Note     string   `json:"note"`
+	Severity string   `json:"severity,omitempty"`
+	Score    float64  `json:"score,omitempty"`
+	KEV      bool     `json:"kev,omitempty"`
 }
 
-// VersionRange es un rango de versiones afectadas, inclusive en ambos
-// extremos. Acepta sufijos como "1.0.1f" o "9.7p1".
+// VersionRange es un rango de versiones afectadas. From y To son
+// inclusivos salvo que FromExcl/ToExcl digan lo contrario (así vienen del
+// NVD: "versionEndExcluding"). From vacío significa "sin mínimo". Acepta
+// sufijos como "1.0.1f" o "9.7p1".
 type VersionRange struct {
-	From string `json:"from"`
-	To   string `json:"to"`
+	From     string `json:"from,omitempty"`
+	FromExcl bool   `json:"from_excl,omitempty"`
+	To       string `json:"to"`
+	ToExcl   bool   `json:"to_excl,omitempty"`
 }
 
-type cveSignature struct {
+// Signature asocia un producto y sus versiones afectadas con CVEs.
+type Signature struct {
 	Product  string         `json:"product"`
 	Affected []VersionRange `json:"affected"`
 	CVEs     []string       `json:"cves"`
 	Note     string         `json:"note"`
+	Severity string         `json:"severity,omitempty"`
+	Score    float64        `json:"score,omitempty"`
+	KEV      bool           `json:"kev,omitempty"`
 
 	re     *regexp.Regexp
-	ranges [][2]version
+	ranges []compiledRange
 }
 
-type signatureFile struct {
-	Format     int            `json:"format"`
-	Updated    string         `json:"updated"`
-	Signatures []cveSignature `json:"signatures"`
+// SignatureFile es el formato completo de signatures.json.
+type SignatureFile struct {
+	Format     int         `json:"format"`
+	Updated    string      `json:"updated"`
+	Notice     string      `json:"notice,omitempty"`
+	Signatures []Signature `json:"signatures"`
+}
+
+type compiledRange struct {
+	hasFrom  bool
+	from     version
+	fromExcl bool
+	to       version
+	toExcl   bool
+}
+
+func (r compiledRange) contains(v version) bool {
+	if r.hasFrom {
+		c := compareVersions(v, r.from)
+		if c < 0 || (c == 0 && r.fromExcl) {
+			return false
+		}
+	}
+	c := compareVersions(v, r.to)
+	return c < 0 || (c == 0 && !r.toExcl)
 }
 
 // CVEDBInfo describe qué base de firmas quedó cargada.
@@ -87,7 +123,7 @@ func (i CVEDBInfo) Stale() bool {
 	return i.AgeDays() > staleAfterDays
 }
 
-var activeSignatures []cveSignature
+var activeSignatures []Signature
 
 func init() {
 	sf, err := parseSignatures(embeddedSignatures)
@@ -97,21 +133,43 @@ func init() {
 	activeSignatures = sf.Signatures
 }
 
+// ValidateSignatures revisa un archivo de firmas completo y devuelve
+// cuántas tiene. La usan el generador y los tests.
+func ValidateSignatures(data []byte) (int, error) {
+	sf, err := parseSignatures(data)
+	return len(sf.Signatures), err
+}
+
+// IsValidVersion indica si una versión se puede comparar ("2.4.49",
+// "1.0.1f", "9.7p1").
+func IsValidVersion(s string) bool {
+	_, ok := parseVersion(s)
+	return ok
+}
+
+// productRegex reconoce el producto como palabra completa, seguido de un
+// separador y la versión: "Apache/2.4.49", "OpenSSH_9.6p1", "vsFTPd
+// 2.3.4", "Microsoft-IIS/6.0", "Exim 4.91", "dropbear_2020.81".
+func productRegex(product string) *regexp.Regexp {
+	return regexp.MustCompile(`(?:^|[^a-z0-9])` + regexp.QuoteMeta(product) + `[\s/_-]v?(\d+(?:\.\d+)*[a-z0-9]*)`)
+}
+
 // parseSignatures valida un archivo de firmas y compila sus patrones.
-// Se usa tanto para el archivo integrado como para el descargado y el
-// de --cve-file, así que un archivo roto nunca llega a usarse.
-func parseSignatures(data []byte) (signatureFile, error) {
-	var sf signatureFile
+// Se usa para el archivo integrado, el descargado y el de --cve-file, así
+// que un archivo roto nunca llega a usarse.
+func parseSignatures(data []byte) (SignatureFile, error) {
+	var sf SignatureFile
 	if err := json.Unmarshal(data, &sf); err != nil {
 		return sf, fmt.Errorf("JSON inválido: %w", err)
 	}
-	if sf.Format > supportedFormat {
-		return sf, fmt.Errorf("el archivo usa el formato %d y esta versión de Falken solo entiende hasta el %d; actualiza Falken", sf.Format, supportedFormat)
+	if sf.Format > SupportedFormat {
+		return sf, fmt.Errorf("el archivo usa el formato %d y esta versión de Falken solo entiende hasta el %d; actualiza Falken", sf.Format, SupportedFormat)
 	}
 	if len(sf.Signatures) == 0 {
 		return sf, errors.New("no contiene firmas")
 	}
 
+	regexes := map[string]*regexp.Regexp{}
 	for i := range sf.Signatures {
 		s := &sf.Signatures[i]
 		s.Product = strings.ToLower(strings.TrimSpace(s.Product))
@@ -119,53 +177,101 @@ func parseSignatures(data []byte) (signatureFile, error) {
 			return sf, fmt.Errorf("firma %d incompleta: necesita product, affected y cves", i+1)
 		}
 
-		// Producto como palabra completa, seguido de un separador y la
-		// versión: "Apache/2.4.49", "OpenSSH_9.6p1", "vsFTPd 2.3.4",
-		// "Microsoft-IIS/6.0", "Exim 4.91".
-		s.re = regexp.MustCompile(`(?:^|[^a-z0-9])` + regexp.QuoteMeta(s.Product) + `[\s/_-]v?(\d+(?:\.\d+)*[a-z0-9]*)`)
+		if regexes[s.Product] == nil {
+			regexes[s.Product] = productRegex(s.Product)
+		}
+		s.re = regexes[s.Product]
 
 		for _, r := range s.Affected {
-			from, ok1 := parseVersion(r.From)
-			to, ok2 := parseVersion(r.To)
-			if !ok1 || !ok2 {
-				return sf, fmt.Errorf("firma %d (%s): rango de versiones inválido %q - %q", i+1, s.Product, r.From, r.To)
+			cr, err := compileRange(r)
+			if err != nil {
+				return sf, fmt.Errorf("firma %d (%s %s): %w", i+1, s.Product, strings.Join(s.CVEs, ","), err)
 			}
-			if compareVersions(from, to) > 0 {
-				return sf, fmt.Errorf("firma %d (%s): 'from' (%s) es mayor que 'to' (%s)", i+1, s.Product, r.From, r.To)
-			}
-			s.ranges = append(s.ranges, [2]version{from, to})
+			s.ranges = append(s.ranges, cr)
 		}
 	}
 	return sf, nil
 }
 
+func compileRange(r VersionRange) (compiledRange, error) {
+	var cr compiledRange
+	to, ok := parseVersion(r.To)
+	if !ok {
+		return cr, fmt.Errorf("versión 'to' inválida: %q", r.To)
+	}
+	cr.to, cr.toExcl = to, r.ToExcl
+
+	if r.From == "" {
+		if r.FromExcl {
+			return cr, errors.New("'from_excl' sin 'from'")
+		}
+		return cr, nil
+	}
+	from, ok := parseVersion(r.From)
+	if !ok {
+		return cr, fmt.Errorf("versión 'from' inválida: %q", r.From)
+	}
+	cr.hasFrom, cr.from, cr.fromExcl = true, from, r.FromExcl
+
+	c := compareVersions(from, to)
+	if c > 0 || (c == 0 && (r.FromExcl || r.ToExcl)) {
+		return cr, fmt.Errorf("rango vacío: %q a %q", r.From, r.To)
+	}
+	return cr, nil
+}
+
 // CorrelateCVEs busca, dentro de un banner ya detectado por -sV, productos
-// cuya versión cae en un rango con CVEs públicos conocidos. Que no haya
-// coincidencia NO significa que el servicio no sea vulnerable: solo que
-// esa versión no está en la base de firmas.
+// cuya versión cae en un rango con CVEs públicos. Devuelve primero las
+// del catálogo KEV de CISA (explotadas activamente) y luego por puntaje.
+// Que no haya coincidencia NO significa que el servicio no sea vulnerable.
 func CorrelateCVEs(banner string) []CVEMatch {
 	if banner == "" {
 		return nil
 	}
 	lower := strings.ToLower(banner)
 
+	// Las versiones encontradas por producto se calculan una sola vez:
+	// con cientos de firmas del mismo producto, esto evita repetir la
+	// misma búsqueda en el banner.
+	found := map[*regexp.Regexp][]version{}
+	seen := map[string]bool{}
 	var hits []CVEMatch
+
 	for _, sig := range activeSignatures {
-		if sig.matches(lower) {
-			hits = append(hits, CVEMatch{CVEIDs: sig.CVEs, Note: sig.Note})
+		versions, ok := found[sig.re]
+		if !ok {
+			for _, m := range sig.re.FindAllStringSubmatch(lower, -1) {
+				if v, ok := parseVersion(m[1]); ok {
+					versions = append(versions, v)
+				}
+			}
+			found[sig.re] = versions
 		}
+		if len(versions) == 0 || !sig.affects(versions) {
+			continue
+		}
+
+		key := strings.Join(sig.CVEs, ",")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		hits = append(hits, CVEMatch{CVEIDs: sig.CVEs, Note: sig.Note, Severity: sig.Severity, Score: sig.Score, KEV: sig.KEV})
 	}
+
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].KEV != hits[j].KEV {
+			return hits[i].KEV
+		}
+		return hits[i].Score > hits[j].Score
+	})
 	return hits
 }
 
-func (s cveSignature) matches(lowerBanner string) bool {
-	for _, m := range s.re.FindAllStringSubmatch(lowerBanner, -1) {
-		v, ok := parseVersion(m[1])
-		if !ok {
-			continue
-		}
+func (s Signature) affects(versions []version) bool {
+	for _, v := range versions {
 		for _, r := range s.ranges {
-			if compareVersions(v, r[0]) >= 0 && compareVersions(v, r[1]) <= 0 {
+			if r.contains(v) {
 				return true
 			}
 		}
@@ -254,7 +360,7 @@ func LoadCVESignatures(extraPath string) (CVEDBInfo, error) {
 		}
 	}
 
-	sigs := append([]cveSignature(nil), base.Signatures...)
+	sigs := append([]Signature(nil), base.Signatures...)
 	info.Updated = base.Updated
 
 	if extraPath != "" {
@@ -279,7 +385,7 @@ func LoadCVESignatures(extraPath string) (CVEDBInfo, error) {
 // valida completo y solo entonces reemplaza la copia local. Si algo falla
 // (sin red, 404, JSON roto), la copia anterior queda intacta.
 func UpdateCVESignatures(ctx context.Context, source string) (CVEDBInfo, error) {
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := &http.Client{Timeout: 60 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
 		return CVEDBInfo{}, err
@@ -295,7 +401,7 @@ func UpdateCVESignatures(ctx context.Context, source string) (CVEDBInfo, error) 
 		return CVEDBInfo{}, fmt.Errorf("%s respondió %s", source, resp.Status)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 50<<20))
 	if err != nil {
 		return CVEDBInfo{}, fmt.Errorf("error leyendo la descarga: %w", err)
 	}

@@ -1,171 +1,208 @@
-# Falken
+<h1 align="center">Falken</h1>
 
-Escáner de reconocimiento rápido escrito en Go, pensado para el día a día de un pentest: barrido de puertos, triage de servicios, recon pasivo y monitoreo de cambios, todo en un solo binario y sin dependencias externas.
+<p align="center">
+  Reconocimiento de red y triage de servicios para pentesting, en un solo binario.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white" alt="Go 1.21+">
+  <img src="https://img.shields.io/badge/dependencias-0-brightgreen" alt="Sin dependencias">
+  <img src="https://img.shields.io/badge/plataformas-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="Linux, Windows y macOS">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licencia-MIT-blue" alt="Licencia MIT"></a>
+  <a href="https://github.com/J3anP/falken/actions/workflows/update-signatures.yml"><img src="https://github.com/J3anP/falken/actions/workflows/update-signatures.yml/badge.svg" alt="Firmas de CVE"></a>
+</p>
+
+---
+
+Falken cubre la primera fase de un pentest: encontrar qué hosts responden, qué puertos tienen abiertos, qué servicio y versión corre en cada uno y cuáles de esas versiones tienen vulnerabilidades públicas. Al terminar entrega un informe listo para el cliente.
+
+Está escrito en Go usando solo la librería estándar. El resultado es un ejecutable sin dependencias que no necesita root ni Npcap, lo que lo hace práctico en máquinas donde no se puede instalar nada.
 
 ## Características
 
-**Escaneo**
-- TCP y UDP con worker pool de goroutines: miles de puertos sin que tu CPU sufra.
-- Rangos CIDR (`-t 10.0.0.0/24`) y listas de objetivos (`-tL`), con varios hosts escaneados en paralelo.
-- Descubrimiento de hosts sin root (no necesita ICMP).
-- Rate limit global, por si no quieres que el firewall del objetivo se ponga nervioso.
-- Ctrl+C limpio: corta el escaneo y conserva lo encontrado hasta ese momento.
-
-**Triage**
-- Banner grabbing de servicios, incluyendo certificados TLS (`-sV`).
-- Correlación de versiones con CVEs del NVD, con severidad, puntaje CVSS y marca de explotación activa (CISA KEV). Las firmas se regeneran cada semana y se actualizan con `--update-cves` sin recompilar.
-- Triage web: código HTTP, header `Server` y título de la página en cada puerto abierto (`-wt`).
-- Detección de WAF/CDN (Cloudflare, Akamai, Imperva...).
-
-**Recon pasivo** (`--passive`)
-- Subdominios vía Certificate Transparency (crt.sh).
-- Registros DNS (A, MX, NS, TXT, CNAME) y WHOIS.
-- Hash del favicon compatible con Shodan.
-- Auditoría de headers de seguridad.
-
-**Flujo de trabajo**
-- Scope enforcement: lo que no está en tu alcance autorizado no se toca.
-- Informe en Markdown listo para el entregable (`--report`).
-- Salida JSON, y lista `host:puerto` para encadenar con nuclei, httpx, etc. (`-oG`).
-- Diff entre dos escaneos y modo de monitoreo continuo que solo avisa cuando algo cambia.
-- Perfil de configuración para no repetir los mismos flags cada vez.
+- Escaneo TCP y UDP concurrente, con rate limit global.
+- Rangos CIDR y listas de objetivos, con varios hosts escaneados en paralelo.
+- Descubrimiento de hosts sin ICMP ni privilegios.
+- Banner grabbing, incluido el certificado TLS.
+- Correlación de versiones con CVEs del NVD, con severidad, puntaje CVSS y marca de explotación activa (CISA KEV).
+- Triage web: código HTTP, header `Server` y título de cada servicio web.
+- Detección de WAF y CDN.
+- Recon pasivo: subdominios por Certificate Transparency, DNS, WHOIS, hash de favicon y headers de seguridad.
+- Control de alcance: los objetivos fuera del scope autorizado no se tocan.
+- Salida en terminal, JSON, Markdown y lista `host:puerto` para encadenar con otras herramientas.
+- Comparación entre escaneos y monitoreo continuo con aviso de cambios.
 
 ## Instalación
 
-Con Go instalado (1.21+):
+Requiere Go 1.21 o superior.
 
 ```bash
 go install github.com/J3anP/falken@latest
 ```
 
-O clonando el repo y compilando vos mismo:
+Desde el código fuente:
 
 ```bash
 git clone https://github.com/J3anP/falken.git
 cd falken
-go build -o falken .
+go build -o falken .        # en Windows: go build -o falken.exe .
 ```
-
-En Windows usa `go build -o falken.exe .`.
 
 ## Uso rápido
 
 ```bash
-./falken -t scanme.nmap.org -p top-100 -sV -wt
+falken -t 10.10.0.5 -p 21,22,80,443,3306 -sV -wt
 ```
 
-## Ejemplos por caso de uso
+```
+  Objetivo   10.10.0.5
+  Puertos    5 puertos
+  Workers    100
+  Modo       TCP
+  Firmas CVE 13 (base del 2026-12-17)
 
-**Recon externo de un dominio**
+[##############################] 100%  5/5 puertos  3 abiertos
 
-```bash
-./falken -t ejemplo.com -p top-100 -sV -wt --waf --passive --report informe.md -o resultado.json
+--------------------------------------------------
+  RESULTADOS — 10.10.0.5
+--------------------------------------------------
+  Puertos     3 abiertos / 5 escaneados
+  Duración    1.207s
+--------------------------------------------------
+  21      open   220 (vsFTPd 2.3.4)
+           ⚠ CVE-2011-2523 — Backdoor en el paquete distribuido de vsftpd 2.3.4 (abre una shell en el puerto 6200)
+  22      open   SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6
+           ⚠ CVE-2024-6387 — regreSSHion: ejecución remota sin autenticación en sshd sobre Linux con glibc. Las distros suelen parchear ...
+  80      open
+           web: http 200  Server: Apache/2.4.49 (Unix)  — "Intranet - Login"
+--------------------------------------------------
 ```
 
-**Barrido de red interna**
+## Casos de uso
+
+### Reconocimiento externo de un dominio
 
 ```bash
-./falken -t 192.168.1.0/24 -p top-100 -sV -wt -hw 10 --report red-interna.md
+falken -t ejemplo.com -p top-100 -sV -wt -waf -passive -report informe.md -o resultado.json
 ```
 
-Solo se muestran los hosts que responden; el resto queda resumido al final y en el informe.
-
-**Varios objetivos respetando el alcance del engagement**
+### Barrido de una red interna
 
 ```bash
-./falken -tL objetivos.txt --scope-file scope.txt -p top-100 -sV -o resultados.json
+falken -t 192.168.1.0/24 -p top-100 -sV -wt -hw 10 -report red-interna.md
 ```
 
-**Encadenar con otras herramientas**
+Solo se muestran los hosts que responden. Los demás quedan resumidos al final y en el informe.
+
+### Varios objetivos dentro de un alcance definido
 
 ```bash
-./falken -t ejemplo.com -p top-100 -oG hosts.txt
+falken -tL objetivos.txt -scope-file scope.txt -p top-100 -sV -o resultados.json
+```
+
+### Encadenar con otras herramientas
+
+```bash
+falken -t ejemplo.com -p top-100 -oG hosts.txt
 cut -f1 hosts.txt | httpx -silent
 cut -f1 hosts.txt | nuclei -silent
 ```
 
-**Comparar dos escaneos (retest)**
+### Retest: comparar dos escaneos
 
 ```bash
-./falken -t 10.0.0.5 -p 1-65535 -sV -o antes.json
-# ...días después...
-./falken -t 10.0.0.5 -p 1-65535 -sV -o despues.json
-./falken --diff-old antes.json --diff-new despues.json
+falken -t 10.0.0.5 -p 1-65535 -sV -o antes.json
+falken -t 10.0.0.5 -p 1-65535 -sV -o despues.json
+falken -diff-old antes.json -diff-new despues.json
 ```
 
-**Monitoreo continuo**
+### Monitoreo continuo
 
 ```bash
-./falken -tL objetivos.txt --scope-file scope.txt -p top-100 -sV --watch 6h
+falken -tL objetivos.txt -scope-file scope.txt -p top-100 -sV -watch 6h
 ```
 
-Re-escanea cada 6 horas, guarda un snapshot por objetivo y ciclo en `falken-snapshots/` y solo imprime lo que cambió: puertos nuevos, cerrados o con otra versión. Se detiene con Ctrl+C. El intervalo mínimo es 1 minuto.
+Re-escanea cada 6 horas, guarda un snapshot JSON por objetivo y ciclo en `falken-snapshots/` e imprime solo los cambios: puertos nuevos, cerrados o con otra versión. El intervalo mínimo es de 1 minuto. Se detiene con Ctrl+C.
 
 ## Opciones
 
-```
-Objetivos
-  -t, -target string      IP, dominio o rango CIDR (ej. 10.0.0.0/24)
-  -tL string              Archivo con objetivos, uno por línea (acepta CIDR)
-  -scope-file string      Alcance autorizado; lo que quede fuera se omite
-  -hw int                 Hosts escaneados en paralelo (default 5)
+Go acepta cada opción con uno o dos guiones (`-report` o `--report`).
 
-Escaneo
-  -p, -ports string       "80,443" / "1-1024" / "top-100" (default "1-1024")
-  -w, -workers int        Conexiones concurrentes por host (default 100)
-  -rate int               Límite global de conexiones por segundo (0 = sin límite)
-  -timeout int            Timeout de conexión en ms (default 800)
-  -Pn                     Saltar el descubrimiento de host
-  -sU                     Modo UDP en vez de TCP
+**Objetivos**
 
-Triage
-  -sV                     Banner de servicio (incluye TLS) + correlación de CVEs
-  -wt                     Triage web: status, header Server y título
-  -waf                    Detectar WAF/CDN
-  -passive                Recon pasivo: subdominios, DNS, WHOIS, favicon, headers
+| Opción | Descripción | Por defecto |
+|---|---|---|
+| `-t`, `-target` | IP, dominio o rango CIDR (`10.0.0.0/24`) | |
+| `-tL` | Archivo con un objetivo por línea; acepta CIDR | |
+| `-scope-file` | Alcance autorizado; los objetivos fuera de él se omiten | |
+| `-hw` | Hosts escaneados en paralelo | `5` |
 
-Salida
-  -o, -output string      Resultado en JSON
-  -oG string              Lista host:puerto para encadenar con otras herramientas
-  -report string          Informe en Markdown
+**Escaneo**
 
-Comparación y monitoreo
-  -diff-old / -diff-new   Comparar dos reportes JSON sin escanear
-  -watch duration         Re-escanear cada intervalo (ej. 30m, 6h) y avisar cambios
-  -watch-dir string       Carpeta de snapshots (default "falken-snapshots")
+| Opción | Descripción | Por defecto |
+|---|---|---|
+| `-p`, `-ports` | Puertos: `80,443`, `1-1024` o `top-100` | `1-1024` |
+| `-w`, `-workers` | Conexiones simultáneas por host | `100` |
+| `-rate` | Máximo de conexiones por segundo, global (`0` = sin límite) | `0` |
+| `-timeout` | Timeout de conexión en milisegundos | `800` |
+| `-Pn` | Omitir el descubrimiento y tratar el host como activo | |
+| `-sU` | Escaneo UDP con sondas para DNS (53), NTP (123) y SNMP (161) | |
 
-Firmas de CVE
-  -update-cves            Descargar las firmas más recientes y salir
-  -cve-file string        Archivo con firmas propias, sumadas a las oficiales
-  -cve-source string      URL alternativa para --update-cves
+**Análisis**
 
-Configuración
-  -config string          Perfil con opciones por defecto (default ~/.falken.conf)
-```
+| Opción | Descripción |
+|---|---|
+| `-sV` | Banner de cada servicio, certificado TLS y correlación con CVEs |
+| `-wt` | Triage web: código HTTP, header `Server` y título de la página |
+| `-waf` | Detección de WAF/CDN: Cloudflare, Akamai, AWS CloudFront, Imperva, F5 BIG-IP, Sucuri, Barracuda, FortiWeb, ModSecurity |
+| `-passive` | Subdominios (crt.sh), registros DNS, WHOIS, hash de favicon y headers de seguridad |
 
-Ojo con `-hw` y `-w`: el máximo de conexiones abiertas a la vez es más o menos `hw × workers`. Si ves errores de "too many open files", baja alguno de los dos o sube el límite con `ulimit -n`.
+**Salida**
 
-## Archivo de scope
+| Opción | Descripción |
+|---|---|
+| `-o`, `-output` | Resultados en JSON |
+| `-oG` | Lista `host:puerto` con el servicio, separada por tabulador |
+| `-report` | Informe en Markdown |
 
-Una entrada por línea. Las líneas vacías y las que empiezan con `#` se ignoran.
+**Comparación y monitoreo**
 
-```
-# Alcance autorizado — cliente ACME
+| Opción | Descripción | Por defecto |
+|---|---|---|
+| `-diff-old`, `-diff-new` | Comparar dos reportes JSON sin escanear | |
+| `-watch` | Re-escanear cada intervalo (`30m`, `6h`) y avisar cambios | |
+| `-watch-dir` | Carpeta de snapshots | `falken-snapshots` |
+
+**Firmas de CVE y configuración**
+
+| Opción | Descripción | Por defecto |
+|---|---|---|
+| `-update-cves` | Descargar la base de firmas más reciente y salir | |
+| `-cve-file` | Firmas propias, sumadas a las oficiales | |
+| `-cve-source` | URL alternativa para `-update-cves` | este repositorio |
+| `-config` | Perfil con opciones por defecto | `~/.falken.conf` |
+
+El máximo de conexiones abiertas a la vez es aproximadamente `hw × workers`. Si aparece el error `too many open files`, reduce uno de los dos valores o sube el límite con `ulimit -n`.
+
+## Archivo de alcance
+
+Un elemento por línea. Las líneas vacías y las que empiezan con `#` se ignoran.
+
+```text
+# Alcance autorizado: cliente ACME
 10.10.0.0/24
 192.168.5.20
 app.acme.com
 *.dev.acme.com
 ```
 
-- `*.dev.acme.com` cubre los subdominios, pero no `dev.acme.com` en sí.
-- Si un dominio no coincide por nombre, Falken lo resuelve y valida su IP contra los rangos.
+`*.dev.acme.com` cubre los subdominios, pero no `dev.acme.com`. Si un dominio no coincide por nombre, Falken lo resuelve y compara sus IPs con los rangos del archivo.
 
 ## Perfil de configuración
 
-Para no escribir siempre los mismos flags, crea `~/.falken.conf` (se carga solo) o pásalo con `--config`:
+Para no repetir las mismas opciones en cada escaneo, crea `~/.falken.conf` o indica otro archivo con `-config`. Las claves son los nombres de las opciones, sin guion. Lo que se pase por línea de comandos tiene prioridad sobre el archivo.
 
 ```ini
-# Perfil por defecto
 workers = 200
 timeout = 600
 rate = 300
@@ -174,30 +211,27 @@ wt = true
 scope-file = /home/kali/engagements/acme/scope.txt
 ```
 
-- Las claves son los nombres de los flags, sin guion.
-- Lo que pases por línea de comandos siempre le gana al archivo.
-
 ## Correlación de CVEs
 
-Con `-sV`, Falken lee la versión de cada banner y la compara contra una base de firmas: producto + rango de versiones afectadas + CVEs. Las versiones se comparan como números, así que `ProFTPD 1.3.5a` (parcheada) no salta con la firma de `1.3.5`, y `OpenSSL/1.0.1g` no salta con Heartbleed.
+Con `-sV`, Falken extrae el producto y la versión de cada banner y los compara con una base de firmas generada desde el [NVD](https://nvd.nist.gov/). La base cubre productos que suelen anunciar su versión en el banner: OpenSSH, Dropbear, Apache, Tomcat, nginx, IIS, lighttpd, PHP, OpenSSL, Exim, ProFTPD, vsftpd y Samba.
 
-La base se genera desde el [NVD](https://nvd.nist.gov/) para los productos que suelen anunciar su versión en el banner: OpenSSH, Dropbear, Apache, Tomcat, nginx, IIS, lighttpd, PHP, OpenSSL, Exim, ProFTPD, vsftpd y Samba. Por defecto incluye las de severidad alta y crítica. Cada coincidencia trae severidad y puntaje CVSS, y las que están en el catálogo [KEV de CISA](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) (explotadas activamente) salen primero y marcadas. En la terminal se muestran las 3 más importantes por puerto; el informe y el JSON traen todas.
+- Las versiones se comparan numéricamente y respetan sufijos: `ProFTPD 1.3.5a` no coincide con una firma de `1.3.5`, y `OpenSSL 1.0.1g` no coincide con Heartbleed.
+- Las vulnerabilidades del catálogo [KEV de CISA](https://www.cisa.gov/known-exploited-vulnerabilities-catalog), es decir, las explotadas activamente, aparecen primero y marcadas.
+- La terminal muestra las tres más relevantes por puerto; el JSON y el informe las incluyen todas.
 
-**Mantener las firmas al día**
-
-```bash
-./falken --update-cves
-```
-
-Descarga la última versión de [`scanner/signatures.json`](scanner/signatures.json) desde este repo y la guarda en tu carpeta de configuración (`~/.config/falken/` en Linux, `%AppData%\falken\` en Windows). No hace falta recompilar. El binario trae su propia copia, así que sin internet también funciona. Si tus firmas tienen más de 90 días, el escaneo te lo recuerda.
-
-**Agregar firmas propias**
+### Actualizar las firmas
 
 ```bash
-./falken -t 10.0.0.5 -p top-100 -sV --cve-file mis-firmas.json
+falken -update-cves
 ```
 
-Mismo formato que `signatures.json`. Se suman a las oficiales:
+Descarga la última versión de [`scanner/signatures.json`](scanner/signatures.json) y la guarda en la carpeta de configuración del usuario (`~/.config/falken/` en Linux, `%AppData%\falken\` en Windows). No requiere recompilar. El binario incluye su propia copia, así que también funciona sin conexión. Si la base tiene más de 90 días, el escaneo lo indica.
+
+### Firmas propias
+
+```bash
+falken -t 10.0.0.5 -p top-100 -sV -cve-file mis-firmas.json
+```
 
 ```json
 {
@@ -212,40 +246,82 @@ Mismo formato que `signatures.json`. Se suman a las oficiales:
 }
 ```
 
-- `product` es el nombre tal como aparece en el banner (`apache`, `openssh`, `microsoft-iis`...), sin distinguir mayúsculas.
-- `from` y `to` son inclusivos y aceptan sufijos como `1.0.1f` o `9.7p1`. Para un límite excluyente usa `"to_excl": true` o `"from_excl": true`; sin `from`, el rango no tiene mínimo.
-- `severity`, `score` y `kev` son opcionales.
+| Campo | Descripción |
+|---|---|
+| `product` | Nombre del producto tal como aparece en el banner (`apache`, `openssh`, `microsoft-iis`) |
+| `affected` | Rangos de versiones. `from` y `to` son inclusivos; `from_excl` y `to_excl` los vuelven excluyentes. Sin `from`, el rango no tiene mínimo |
+| `cves` | Identificadores CVE |
+| `note` | Descripción breve |
+| `severity`, `score`, `kev` | Opcionales: severidad, puntaje CVSS y si figura en CISA KEV |
 
-**Regenerar la base desde el NVD** (para mantenedores)
+### Limitaciones
+
+La correlación se basa en la versión que anuncia el banner, por lo que sirve para priorizar, no para confirmar. Muchas distribuciones aplican parches sin cambiar el número de versión: un `OpenSSH_8.9p1 Ubuntu` puede estar corregido. Cada coincidencia debe validarse antes de reportarse como hallazgo, y la ausencia de coincidencias no implica que el servicio sea seguro. Para un análisis de vulnerabilidades completo, usa herramientas como nuclei, Nessus u OpenVAS.
+
+## Mantenimiento de la base de firmas
+
+`scanner/signatures.json` se genera automáticamente y no se edita a mano. Lo produce `cmd/gensigs` a partir de la API del NVD y de las firmas curadas en `scanner/signatures_manual.json`.
 
 ```bash
 go run ./cmd/gensigs
 ```
 
-- Consulta la API del NVD, mezcla el resultado con `scanner/signatures_manual.json` y escribe `scanner/signatures.json`. Ese archivo no se edita a mano.
-- Sin clave tarda un par de minutos (el NVD permite 5 consultas cada 30 segundos). Con una [clave gratuita](https://nvd.nist.gov/developers/request-an-api-key) es mucho más rápido: `NVD_API_KEY=tu-clave go run ./cmd/gensigs`.
-- `-min-severity MEDIUM` incluye también las de severidad media; `-products openssh,apache` limita los productos.
-- Si no hay firmas nuevas, no reescribe el archivo.
-- El workflow `.github/workflows/update-signatures.yml` lo corre solo cada lunes y sube los cambios.
+| Opción | Descripción | Por defecto |
+|---|---|---|
+| `-min-severity` | Severidad mínima a incluir: `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` | `HIGH` |
+| `-products` | Limitar a ciertos productos (`openssh,apache`) | todos |
+| `-api-key` | Clave de la API del NVD; también se lee de `NVD_API_KEY` | |
 
-**Firmas curadas a mano:** van en `scanner/signatures_manual.json`, para casos que el NVD no cubre bien o para dejar una nota en español. Tienen prioridad sobre las del NVD para el mismo CVE, y el generador les agrega severidad, puntaje y KEV automáticamente. ¿Encontraste una versión vulnerable que falta? Agrégala ahí y manda un pull request.
+Si no hay CVEs nuevos, el archivo no se reescribe. Las firmas manuales tienen prioridad sobre las del NVD para el mismo CVE, y el generador les agrega severidad, puntaje y marca KEV. Los CVEs que el NVD todavía no analizó no traen rangos de versiones y no se incluyen hasta que lo hace; los casos urgentes se pueden agregar a mano.
 
-**Lo que el NVD no cubre:** los CVEs recientes que el NVD todavía no analizó no traen rangos de versiones, así que no entran hasta que los procesa. Para lo urgente, agrégalos a mano.
+### Clave de la API del NVD
 
-**Límites, sin vueltas:** esto sirve para priorizar, no para confirmar. Muchas distribuciones parchean sin cambiar el número de versión (un `OpenSSH_8.9p1 Ubuntu` puede estar parcheado), así que cada coincidencia hay que validarla a mano antes de reportarla. Y que no haya coincidencia no significa que el servicio sea seguro. Para escaneo de vulnerabilidades en serio usa nuclei, Nessus u OpenVAS.
+No es obligatoria: sin clave se generan exactamente las mismas firmas. Solo cambia la velocidad y la estabilidad.
 
-## Tests
+| | Sin clave | Con clave |
+|---|---|---|
+| Límite del NVD | 5 consultas cada 30 s | 50 consultas cada 30 s |
+| Duración aproximada | 2 minutos | 20 segundos |
+| Rechazos del NVD | Más frecuentes, sobre todo desde GitHub Actions | Poco frecuentes |
+
+Ante un rechazo, el generador reintenta hasta cinco veces; si aun así falla, el archivo anterior se conserva. La clave se solicita gratis en [nvd.nist.gov](https://nvd.nist.gov/developers/request-an-api-key).
+
+```bash
+NVD_API_KEY=tu-clave go run ./cmd/gensigs            # Linux / macOS
+$env:NVD_API_KEY="tu-clave"; go run ./cmd/gensigs    # Windows PowerShell
+```
+
+### Actualización automática
+
+El workflow [`update-signatures.yml`](.github/workflows/update-signatures.yml) regenera la base cada lunes y publica los cambios en el repositorio. Para que sea estable, guarda la clave como secret `NVD_API_KEY` en *Settings → Secrets and variables → Actions*. Para ejecutarlo manualmente, usa *Actions → Actualizar firmas de CVE → Run workflow*.
+
+## Desarrollo
+
+```text
+falken/
+├── main.go                  Línea de comandos y orquestación
+├── cmd/gensigs/             Generador de la base de firmas desde el NVD
+├── scanner/
+│   ├── scan.go, udp.go      Escaneo TCP y UDP
+│   ├── discovery.go         Descubrimiento de hosts
+│   ├── banner.go, tls.go    Banners y certificados
+│   ├── webtriage.go, waf.go Triage web y detección de WAF
+│   ├── cve.go               Correlación de CVEs
+│   ├── signatures*.json     Base de firmas
+│   ├── passive.go, ...      Reconocimiento pasivo
+│   ├── scope.go, targets.go Alcance y objetivos
+│   └── report.go, ...       Formatos de salida
+└── .github/workflows/       Actualización semanal de firmas
+```
 
 ```bash
 go test ./...
 ```
 
-## Aviso
+## Uso responsable
 
-Esta herramienta es solo para uso en sistemas donde tengas autorización explícita.
-El uso no autorizado contra redes de terceros es ilegal. El autor no se hace
-responsable del mal uso de esta herramienta.
+Falken está pensado para pruebas de seguridad autorizadas. Úsalo solo contra sistemas propios o para los que tengas permiso explícito y por escrito. El acceso no autorizado a sistemas de terceros es un delito en la mayoría de los países. El autor no se responsabiliza por el mal uso de esta herramienta.
 
 ## Licencia
 
-MIT. Usalo, modificalo, lo que quieras - solo no me culpes si algo explota.
+Distribuido bajo la [licencia MIT](LICENSE). Desarrollado por **l4nc3l0t**.

@@ -31,6 +31,9 @@ type Config struct {
 	WatchDir      string        // --watch-dir
 	ConfigPath    string        // --config
 	HostWorkers   int           // -hw
+	UpdateCVEs    bool          // --update-cves
+	CVEFile       string        // --cve-file
+	CVESource     string        // --cve-source
 
 	// Quiet desactiva la barra de progreso por host (la usa el escaneo de
 	// varios hosts en paralelo, que muestra un progreso global).
@@ -95,6 +98,10 @@ func ParseFlags() *Config {
 	flag.StringVar(&cfg.ConfigPath, "config", "", "Config file with default options (key = value). Defaults to ~/.falken.conf if it exists")
 	flag.IntVar(&cfg.HostWorkers, "hw", 5, "Hosts scanned in parallel when there are several targets (CIDR or -tL). Total sockets ≈ hw × workers")
 
+	flag.BoolVar(&cfg.UpdateCVEs, "update-cves", false, "Download the latest CVE signatures from the Falken repo and exit")
+	flag.StringVar(&cfg.CVEFile, "cve-file", "", "Extra CVE signatures file (same JSON format), added on top of the official ones")
+	flag.StringVar(&cfg.CVESource, "cve-source", DefaultCVESource, "URL that --update-cves downloads signatures from")
+
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Uso: %s -t <target> -p <ports> [opciones]\n\n", os.Args[0])
 		flag.PrintDefaults()
@@ -129,7 +136,7 @@ func ParseFlags() *Config {
 	}
 
 	diffMode := cfg.DiffOld != "" && cfg.DiffNew != ""
-	if cfg.Target == "" && cfg.TargetsFile == "" && !diffMode {
+	if cfg.Target == "" && cfg.TargetsFile == "" && !diffMode && !cfg.UpdateCVEs {
 		flag.Usage()
 		os.Exit(1)
 	}

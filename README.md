@@ -13,7 +13,7 @@ Escáner de reconocimiento rápido escrito en Go, pensado para el día a día de
 
 **Triage**
 - Banner grabbing de servicios, incluyendo certificados TLS (`-sV`).
-- Correlación de versiones con CVEs públicos conocidos (vsftpd 2.3.4, Apache 2.4.49, Heartbleed, etc.).
+- Correlación de versiones con CVEs del NVD, con severidad, puntaje CVSS y marca de explotación activa (CISA KEV). Las firmas se regeneran cada semana y se actualizan con `--update-cves` sin recompilar.
 - Triage web: código HTTP, header `Server` y título de la página en cada puerto abierto (`-wt`).
 - Detección de WAF/CDN (Cloudflare, Akamai, Imperva...).
 
@@ -134,6 +134,11 @@ Comparación y monitoreo
   -watch duration         Re-escanear cada intervalo (ej. 30m, 6h) y avisar cambios
   -watch-dir string       Carpeta de snapshots (default "falken-snapshots")
 
+Firmas de CVE
+  -update-cves            Descargar las firmas más recientes y salir
+  -cve-file string        Archivo con firmas propias, sumadas a las oficiales
+  -cve-source string      URL alternativa para --update-cves
+
 Configuración
   -config string          Perfil con opciones por defecto (default ~/.falken.conf)
 ```
@@ -172,9 +177,62 @@ scope-file = /home/kali/engagements/acme/scope.txt
 - Las claves son los nombres de los flags, sin guion.
 - Lo que pases por línea de comandos siempre le gana al archivo.
 
-## Sobre la correlación de CVEs
+## Correlación de CVEs
 
-Compara la versión del banner contra una tabla curada de versiones con CVEs públicos muy conocidos. Sirve para priorizar, no para confirmar: una coincidencia hay que validarla a mano antes de reportarla, y que no haya coincidencia no significa que el servicio esté libre de vulnerabilidades. Para un escaneo de vulnerabilidades en serio usa nuclei, Nessus u OpenVAS.
+Con `-sV`, Falken lee la versión de cada banner y la compara contra una base de firmas: producto + rango de versiones afectadas + CVEs. Las versiones se comparan como números, así que `ProFTPD 1.3.5a` (parcheada) no salta con la firma de `1.3.5`, y `OpenSSL/1.0.1g` no salta con Heartbleed.
+
+La base se genera desde el [NVD](https://nvd.nist.gov/) para los productos que suelen anunciar su versión en el banner: OpenSSH, Dropbear, Apache, Tomcat, nginx, IIS, lighttpd, PHP, OpenSSL, Exim, ProFTPD, vsftpd y Samba. Por defecto incluye las de severidad alta y crítica. Cada coincidencia trae severidad y puntaje CVSS, y las que están en el catálogo [KEV de CISA](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) (explotadas activamente) salen primero y marcadas. En la terminal se muestran las 3 más importantes por puerto; el informe y el JSON traen todas.
+
+**Mantener las firmas al día**
+
+```bash
+./falken --update-cves
+```
+
+Descarga la última versión de [`scanner/signatures.json`](scanner/signatures.json) desde este repo y la guarda en tu carpeta de configuración (`~/.config/falken/` en Linux, `%AppData%\falken\` en Windows). No hace falta recompilar. El binario trae su propia copia, así que sin internet también funciona. Si tus firmas tienen más de 90 días, el escaneo te lo recuerda.
+
+**Agregar firmas propias**
+
+```bash
+./falken -t 10.0.0.5 -p top-100 -sV --cve-file mis-firmas.json
+```
+
+Mismo formato que `signatures.json`. Se suman a las oficiales:
+
+```json
+{
+  "signatures": [
+    {
+      "product": "openssh",
+      "affected": [{ "from": "8.5p1", "to": "9.7p1" }],
+      "cves": ["CVE-2024-6387"],
+      "note": "regreSSHion"
+    }
+  ]
+}
+```
+
+- `product` es el nombre tal como aparece en el banner (`apache`, `openssh`, `microsoft-iis`...), sin distinguir mayúsculas.
+- `from` y `to` son inclusivos y aceptan sufijos como `1.0.1f` o `9.7p1`. Para un límite excluyente usa `"to_excl": true` o `"from_excl": true`; sin `from`, el rango no tiene mínimo.
+- `severity`, `score` y `kev` son opcionales.
+
+**Regenerar la base desde el NVD** (para mantenedores)
+
+```bash
+go run ./cmd/gensigs
+```
+
+- Consulta la API del NVD, mezcla el resultado con `scanner/signatures_manual.json` y escribe `scanner/signatures.json`. Ese archivo no se edita a mano.
+- Sin clave tarda un par de minutos (el NVD permite 5 consultas cada 30 segundos). Con una [clave gratuita](https://nvd.nist.gov/developers/request-an-api-key) es mucho más rápido: `NVD_API_KEY=tu-clave go run ./cmd/gensigs`.
+- `-min-severity MEDIUM` incluye también las de severidad media; `-products openssh,apache` limita los productos.
+- Si no hay firmas nuevas, no reescribe el archivo.
+- El workflow `.github/workflows/update-signatures.yml` lo corre solo cada lunes y sube los cambios.
+
+**Firmas curadas a mano:** van en `scanner/signatures_manual.json`, para casos que el NVD no cubre bien o para dejar una nota en español. Tienen prioridad sobre las del NVD para el mismo CVE, y el generador les agrega severidad, puntaje y KEV automáticamente. ¿Encontraste una versión vulnerable que falta? Agrégala ahí y manda un pull request.
+
+**Lo que el NVD no cubre:** los CVEs recientes que el NVD todavía no analizó no traen rangos de versiones, así que no entran hasta que los procesa. Para lo urgente, agrégalos a mano.
+
+**Límites, sin vueltas:** esto sirve para priorizar, no para confirmar. Muchas distribuciones parchean sin cambiar el número de versión (un `OpenSSH_8.9p1 Ubuntu` puede estar parcheado), así que cada coincidencia hay que validarla a mano antes de reportarla. Y que no haya coincidencia no significa que el servicio sea seguro. Para escaneo de vulnerabilidades en serio usa nuclei, Nessus u OpenVAS.
 
 ## Tests
 

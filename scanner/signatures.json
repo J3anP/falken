@@ -1,0 +1,84 @@
+{
+  "format": 1,
+  "updated": "2026-12-17",
+  "signatures": [
+    {
+      "product": "vsftpd",
+      "affected": [{ "from": "2.3.4", "to": "2.3.4" }],
+      "cves": ["CVE-2011-2523"],
+      "note": "Backdoor en el paquete distribuido de vsftpd 2.3.4 (abre una shell en el puerto 6200)"
+    },
+    {
+      "product": "proftpd",
+      "affected": [{ "from": "1.3.2", "to": "1.3.3b" }],
+      "cves": ["CVE-2010-4221"],
+      "note": "Desbordamiento de pila en el manejo de Telnet IAC; corregido en 1.3.3c"
+    },
+    {
+      "product": "proftpd",
+      "affected": [{ "from": "1.3.5", "to": "1.3.5" }],
+      "cves": ["CVE-2015-3306"],
+      "note": "mod_copy permite leer y escribir archivos sin autenticación (SITE CPFR/CPTO); solo si mod_copy está cargado. Corregido en 1.3.5a"
+    },
+    {
+      "product": "apache",
+      "affected": [{ "from": "2.4.49", "to": "2.4.49" }],
+      "cves": ["CVE-2021-41773", "CVE-2021-42013"],
+      "note": "Path traversal; ejecución remota si mod_cgi está habilitado"
+    },
+    {
+      "product": "apache",
+      "affected": [{ "from": "2.4.50", "to": "2.4.50" }],
+      "cves": ["CVE-2021-42013"],
+      "note": "Corrección incompleta del path traversal de 2.4.49"
+    },
+    {
+      "product": "microsoft-iis",
+      "affected": [{ "from": "6.0", "to": "6.0" }],
+      "cves": ["CVE-2017-7269"],
+      "note": "Desbordamiento en WebDAV (ScStoragePathFromUrl); solo si WebDAV está habilitado"
+    },
+    {
+      "product": "samba",
+      "affected": [{ "from": "3.0.0", "to": "3.0.24" }],
+      "cves": ["CVE-2007-2447"],
+      "note": "Inyección de comandos vía 'username map script'"
+    },
+    {
+      "product": "openssl",
+      "affected": [{ "from": "1.0.1", "to": "1.0.1f" }],
+      "cves": ["CVE-2014-0160"],
+      "note": "Heartbleed: fuga de memoria del proceso vía heartbeat TLS"
+    },
+    {
+      "product": "nginx",
+      "affected": [{ "from": "1.3.9", "to": "1.4.0" }],
+      "cves": ["CVE-2013-2028"],
+      "note": "Desbordamiento de pila con chunked transfer-encoding"
+    },
+    {
+      "product": "wordpress",
+      "affected": [{ "from": "4.7.0", "to": "4.7.1" }],
+      "cves": ["CVE-2017-1001000"],
+      "note": "Inyección de contenido vía REST API"
+    },
+    {
+      "product": "openssh",
+      "affected": [{ "from": "0.0", "to": "7.2p2" }],
+      "cves": ["CVE-2016-6210"],
+      "note": "Enumeración de usuarios por tiempo de respuesta; corregido en 7.3"
+    },
+    {
+      "product": "openssh",
+      "affected": [{ "from": "8.5p1", "to": "9.7p1" }],
+      "cves": ["CVE-2024-6387"],
+      "note": "regreSSHion: ejecución remota sin autenticación en sshd sobre Linux con glibc. Las distros suelen parchear sin cambiar la versión: validar el paquete instalado"
+    },
+    {
+      "product": "exim",
+      "affected": [{ "from": "4.87", "to": "4.91" }],
+      "cves": ["CVE-2019-10149"],
+      "note": "Ejecución remota de comandos en deliver_message(); corregido en 4.92"
+    }
+  ]
+}

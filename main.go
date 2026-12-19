@@ -18,6 +18,18 @@ func main() {
 	scanner.PrintBanner()
 	cfg := scanner.ParseFlags()
 
+	// Actualizar firmas de CVE y salir.
+	if cfg.UpdateCVEs {
+		scanner.LogInfo("Descargando firmas de CVE desde %s ...", cfg.CVESource)
+		info, err := scanner.UpdateCVESignatures(context.Background(), cfg.CVESource)
+		if err != nil {
+			scanner.LogError("No se pudieron actualizar las firmas: %v", err)
+			os.Exit(1)
+		}
+		scanner.LogSuccess("Firmas actualizadas: %d firmas (base del %s) guardadas en %s", info.Count, info.Updated, info.Source)
+		return
+	}
+
 	// Modo diff: compara dos reportes JSON previos y termina, sin escanear nada.
 	if cfg.DiffOld != "" && cfg.DiffNew != "" {
 		diff, err := scanner.DiffReports(cfg.DiffOld, cfg.DiffNew)
@@ -41,6 +53,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	cveInfo, err = scanner.LoadCVESignatures(cfg.CVEFile)
+	if err != nil {
+		scanner.LogError("Firmas de CVE: %v", err)
+		os.Exit(1)
+	}
+	if cveInfo.Warning != "" {
+		scanner.LogError("%s", cveInfo.Warning)
+	}
+
 	var scope *scanner.Scope
 	if cfg.ScopeFile != "" {
 		scope, err = scanner.LoadScope(cfg.ScopeFile)
@@ -62,6 +83,54 @@ func main() {
 	if err := writeOutputs(cfg, reports); err != nil {
 		scanner.LogError("%v", err)
 		os.Exit(1)
+	}
+}
+
+// cveInfo describe la base de firmas de CVE cargada, para mostrarla en el
+// encabezado del escaneo.
+var cveInfo scanner.CVEDBInfo
+
+// printCVEInfo muestra qué firmas se usan cuando -sV está activo, y sugiere
+// actualizarlas si son viejas.
+func printCVEInfo(cfg *scanner.Config) {
+	if !cfg.GrabBanners {
+		return
+	}
+	line := fmt.Sprintf("  Firmas CVE %d (base del %s)", cveInfo.Count, cveInfo.Updated)
+	if cveInfo.Extra > 0 {
+		line += fmt.Sprintf(", %d propias", cveInfo.Extra)
+	}
+	fmt.Println(line)
+	if cveInfo.Stale() {
+		fmt.Printf("             tienen %d días: corre ./falken --update-cves\n", cveInfo.AgeDays())
+	}
+}
+
+// maxHintsTerminal limita cuántos CVEs se muestran por puerto en la
+// terminal; el detalle completo va en --report y -o.
+const maxHintsTerminal = 3
+
+// printCVEHints muestra los CVEs más relevantes de un puerto: primero los
+// explotados activamente (KEV) y luego por puntaje, como los ordena
+// CorrelateCVEs.
+func printCVEHints(hints []scanner.CVEMatch) {
+	for i, h := range hints {
+		if i == maxHintsTerminal {
+			fmt.Printf("           … y %d CVE(s) más (detalle completo con --report o -o)\n", len(hints)-maxHintsTerminal)
+			break
+		}
+		tag := ""
+		if h.Severity != "" {
+			tag = fmt.Sprintf(" [%s %.1f]", h.Severity, h.Score)
+		}
+		if h.KEV {
+			tag += " [KEV: explotada activamente]"
+		}
+		note := h.Note
+		if r := []rune(note); len(r) > 110 {
+			note = string(r[:107]) + "..."
+		}
+		fmt.Printf("           ⚠ %s%s — %s\n", strings.Join(h.CVEIDs, ", "), tag, note)
 	}
 }
 
@@ -392,6 +461,7 @@ func printMultiScanInfo(cfg *scanner.Config, hosts int, ports []int) {
 	if cfg.RateLimit > 0 {
 		fmt.Printf("  Rate limit %d conexiones/seg (global)\n", cfg.RateLimit)
 	}
+	printCVEInfo(cfg)
 	fmt.Println()
 }
 
@@ -466,6 +536,7 @@ func printScanInfo(cfg *scanner.Config, ports []int) {
 	if cfg.RateLimit > 0 {
 		fmt.Printf("  Rate limit %d conexiones/seg\n", cfg.RateLimit)
 	}
+	printCVEInfo(cfg)
 	fmt.Println()
 }
 
@@ -560,9 +631,7 @@ func printFinalReport(report scanner.ScanReport, portsScanned int, wafRequested 
 			} else {
 				fmt.Printf("  %-6d  open\n", r.Port)
 			}
-			for _, hint := range r.CVEHints {
-				fmt.Printf("           ⚠ %s — %s\n", strings.Join(hint.CVEIDs, ", "), hint.Note)
-			}
+			printCVEHints(r.CVEHints)
 			if r.WebInfo != nil {
 				line := fmt.Sprintf("           web: %s %d", r.WebInfo.Scheme, r.WebInfo.StatusCode)
 				if r.WebInfo.Server != "" {

@@ -19,7 +19,7 @@ func ExportMarkdown(reports []ScanReport, path string) error {
 	b.WriteString(fmt.Sprintf("Generado: %s\n\n", time.Now().Format("2006-01-02 15:04 MST")))
 
 	// Resumen ejecutivo
-	totalOpen, totalCVE, alive := 0, 0, 0
+	totalOpen, totalCVE, totalKEV, alive := 0, 0, 0, 0
 	for _, r := range reports {
 		if r.HostAlive {
 			alive++
@@ -27,13 +27,22 @@ func ExportMarkdown(reports []ScanReport, path string) error {
 		totalOpen += len(r.OpenPorts)
 		for _, p := range r.OpenPorts {
 			totalCVE += len(p.CVEHints)
+			for _, h := range p.CVEHints {
+				if h.KEV {
+					totalKEV++
+				}
+			}
 		}
 	}
 
 	b.WriteString("## Resumen\n\n")
 	b.WriteString(fmt.Sprintf("- Objetivos escaneados: **%d** (%d respondieron)\n", len(reports), alive))
 	b.WriteString(fmt.Sprintf("- Puertos abiertos en total: **%d**\n", totalOpen))
-	b.WriteString(fmt.Sprintf("- Coincidencias con CVEs conocidos: **%d**\n\n", totalCVE))
+	b.WriteString(fmt.Sprintf("- Coincidencias con CVEs conocidos: **%d**\n", totalCVE))
+	if totalKEV > 0 {
+		b.WriteString(fmt.Sprintf("- De ellas, explotadas activamente según el catálogo KEV de CISA: **%d**\n", totalKEV))
+	}
+	b.WriteString("\n")
 
 	var down []string
 	if alive > 0 {
@@ -93,7 +102,14 @@ func ExportMarkdown(reports []ScanReport, path string) error {
 			var findings []string
 			for _, p := range ports {
 				for _, h := range p.CVEHints {
-					findings = append(findings, fmt.Sprintf("- **Puerto %d** — %s: %s", p.Port, strings.Join(h.CVEIDs, ", "), h.Note))
+					tag := ""
+					if h.Severity != "" {
+						tag = fmt.Sprintf(" (%s %.1f)", h.Severity, h.Score)
+					}
+					if h.KEV {
+						tag += " **[explotada activamente — CISA KEV]**"
+					}
+					findings = append(findings, fmt.Sprintf("- **Puerto %d** — %s%s: %s", p.Port, strings.Join(h.CVEIDs, ", "), tag, h.Note))
 				}
 			}
 			if len(findings) > 0 {

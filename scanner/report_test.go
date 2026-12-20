@@ -23,6 +23,8 @@ func TestMdCell(t *testing.T) {
 }
 
 func TestExportMarkdown(t *testing.T) {
+	withManualSignatures(t)
+
 	reports := []ScanReport{
 		{
 			Target: "10.0.0.5", HostAlive: true, StartTime: time.Now(), Duration: "1s",

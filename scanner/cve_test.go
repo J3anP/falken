@@ -21,7 +21,22 @@ func hasCVE(hits []CVEMatch, id string) bool {
 	return false
 }
 
+// withManualSignatures usa solo las firmas curadas a mano durante un test.
+// Los tests del motor de correlación no deben depender de signatures.json:
+// ese archivo se regenera desde el NVD y cada semana trae CVEs nuevos, así
+// que una versión que hoy no tiene coincidencias mañana puede tenerlas.
+func withManualSignatures(t *testing.T) {
+	t.Helper()
+	data, err := os.ReadFile("signatures_manual.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withSignatures(t, string(data))
+}
+
 func TestCorrelateCVEs(t *testing.T) {
+	withManualSignatures(t)
+
 	tests := []struct {
 		banner  string
 		wantCVE string // "" = no debería haber ninguna coincidencia

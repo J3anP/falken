@@ -9,6 +9,8 @@
   <img src="https://img.shields.io/badge/dependencias-0-brightgreen" alt="Sin dependencias">
   <img src="https://img.shields.io/badge/plataformas-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="Linux, Windows y macOS">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licencia-MIT-blue" alt="Licencia MIT"></a>
+  <a href="https://github.com/J3anP/falken/releases/latest"><img src="https://img.shields.io/github/v/release/J3anP/falken?label=versi%C3%B3n" alt="Última versión"></a>
+  <a href="https://github.com/J3anP/falken/actions/workflows/tests.yml"><img src="https://github.com/J3anP/falken/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
   <a href="https://github.com/J3anP/falken/actions/workflows/update-signatures.yml"><img src="https://github.com/J3anP/falken/actions/workflows/update-signatures.yml/badge.svg" alt="Firmas de CVE"></a>
 </p>
 
@@ -18,12 +20,16 @@ Falken cubre la primera fase de un pentest: encontrar qué hosts responden, qué
 
 Está escrito en Go usando solo la librería estándar. El resultado es un ejecutable sin dependencias que no necesita root ni Npcap, lo que lo hace práctico en máquinas donde no se puede instalar nada.
 
+<p align="center">
+  <img src="docs/apache-2.4.49.png" alt="Falken detectando CVE-2021-41773 en Apache 2.4.49" width="900">
+</p>
+
 ## Características
 
 - Escaneo TCP y UDP concurrente, con rate limit global.
 - Rangos CIDR y listas de objetivos, con varios hosts escaneados en paralelo.
 - Descubrimiento de hosts sin ICMP ni privilegios.
-- Banner grabbing, incluido el certificado TLS.
+- Banner grabbing, incluido el certificado TLS, y versión desde los headers HTTP.
 - Correlación de versiones con CVEs del NVD, con severidad, puntaje CVSS y marca de explotación activa (CISA KEV).
 - Nivel de confianza por coincidencia: descarta los CVEs que Debian y Ubuntu ya parchearon sin cambiar la versión.
 - Triage web: código HTTP, headers que delatan versiones, generador del CMS y título de cada servicio web.
@@ -34,6 +40,21 @@ Está escrito en Go usando solo la librería estándar. El resultado es un ejecu
 - Comparación entre escaneos y monitoreo continuo con aviso de cambios.
 
 ## Instalación
+
+### Binarios
+
+Descarga el archivo de tu sistema desde [Releases](https://github.com/J3anP/falken/releases/latest), descomprímelo y ejecuta `falken` (o `falken.exe` en Windows). No requiere instalar nada más.
+
+```bash
+# Linux (x86_64)
+curl -LO https://github.com/J3anP/falken/releases/latest/download/falken_linux_amd64.tar.gz
+tar -xzf falken_linux_amd64.tar.gz
+./falken_linux_amd64/falken -h
+```
+
+Cada versión incluye `checksums.txt` para verificar la descarga con `sha256sum -c checksums.txt --ignore-missing`.
+
+### Con Go
 
 Requiere Go 1.21 o superior.
 
@@ -52,34 +73,20 @@ go build -o falken .        # en Windows: go build -o falken.exe .
 ## Uso rápido
 
 ```bash
-falken -t 10.10.0.5 -p 21,22,80,443,3306 -sV -wt
+falken -t 10.10.0.5 -p top-100 -sV
 ```
 
-```
-  Objetivo   10.10.0.5
-  Puertos    5 puertos
-  Workers    100
-  Modo       TCP
-  Firmas CVE 13 (base del 2026-12-17)
+Con `-sV`, Falken toma la versión de cada servicio y la cruza con la base de CVEs. En la captura de arriba, un Apache 2.4.49 en un puerto no estándar aparece con CVE-2021-41773 en confianza alta y marcado como explotado activamente según CISA KEV.
 
-[##############################] 100%  5/5 puertos  3 abiertos
+### Menos falsos positivos
 
---------------------------------------------------
-  RESULTADOS — 10.10.0.5
---------------------------------------------------
-  Puertos     3 abiertos / 5 escaneados
-  Duración    1.207s
---------------------------------------------------
-  21      open   220 (vsFTPd 2.3.4)
-           ⚠ CVE-2011-2523 (confianza alta) — Backdoor en el paquete distribuido de vsftpd 2.3.4 (abre una shell en el puerto 6200)
-  22      open   SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6
-           ⚠ CVE-2024-6387 (confianza alta) — regreSSHion: ejecución remota sin autenticación en sshd sobre Linux con glibc...
-             ↳ paquete de Ubuntu 8.9p1-3ubuntu0.6 anterior al parche 8.9p1-3ubuntu0.10
-  80      open   http · Apache/2.4.49 (Unix)
-           ⚠ CVE-2021-41773, CVE-2021-42013 (confianza alta) — Path traversal; ejecución remota si mod_cgi está habilitado
-           web: http 200  Server: Apache/2.4.49 (Unix)  — "Intranet - Login"
---------------------------------------------------
-```
+Las distribuciones Linux parchean sin cambiar el número de versión, así que un escáner que solo mira la versión marca como vulnerable un servidor ya corregido. Falken lee la revisión del paquete en el banner y la compara con los avisos de seguridad de Ubuntu y Debian:
+
+<p align="center">
+  <img src="docs/ubuntu-openssh.png" alt="Falken descartando 11 CVEs parcheados por Ubuntu en OpenSSH 8.9p1" width="900">
+</p>
+
+En este OpenSSH 8.9p1 de Ubuntu 22.04, 11 de las 12 coincidencias por versión se descartan porque Ubuntu ya publicó el parche. Queda una para validar a mano. El detalle de cada descarte está en el informe (`-report`).
 
 ## Casos de uso
 
@@ -345,11 +352,19 @@ falken/
 │   ├── passive.go, ...      Reconocimiento pasivo
 │   ├── scope.go, targets.go Alcance y objetivos
 │   └── report.go, ...       Formatos de salida
-└── .github/workflows/       Actualización semanal de firmas
+├── docs/                    Capturas del README
+└── .github/workflows/       Tests, publicación de versiones y firmas semanales
 ```
 
 ```bash
 go test ./...
+```
+
+Para publicar una versión, crea una etiqueta y súbela; el workflow `release.yml` compila los binarios y los publica en Releases:
+
+```bash
+git tag v1.0.1
+git push origin v1.0.1
 ```
 
 ## Uso responsable

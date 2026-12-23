@@ -1,0 +1,31 @@
+# Compila y corre los tests en cada push y pull request.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Tests
+        run: go test -race ./...
+
+      - name: Compila en Windows y macOS
+        run: |
+          GOOS=windows go build -o /dev/null .
+          GOOS=darwin go build -o /dev/null .

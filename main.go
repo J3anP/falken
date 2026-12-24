@@ -669,9 +669,9 @@ func printFinalReport(report scanner.ScanReport, portsScanned int, wafRequested 
 		fmt.Println(separator)
 		for _, r := range report.OpenPorts {
 			if r.Service != "" {
-				fmt.Printf("  %-6d  open   %s\n", r.Port, r.Service)
+				fmt.Printf("  %-6d  %s   %s\n", r.Port, r.State, r.Service)
 			} else {
-				fmt.Printf("  %-6d  open\n", r.Port)
+				fmt.Printf("  %-6d  %s\n", r.Port, r.State)
 			}
 			printCVEHints(r.CVEHints)
 			if r.WebInfo != nil {

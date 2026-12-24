@@ -112,7 +112,7 @@ func ExportMarkdown(reports []ScanReport, path string) error {
 			b.WriteString("| Puerto | Servicio / banner | Web |\n")
 			b.WriteString("|---|---|---|\n")
 			for _, p := range ports {
-				b.WriteString(fmt.Sprintf("| %d | %s | %s |\n", p.Port, mdCell(p.Service), mdCell(webSummary(p.WebInfo))))
+				b.WriteString(fmt.Sprintf("| %d | %s | %s |\n", p.Port, mdCell(serviceSummary(p)), mdCell(webSummary(p.WebInfo))))
 			}
 			b.WriteString("\n")
 
@@ -204,6 +204,15 @@ func writePassiveSection(b *strings.Builder, pr *PassiveReport) {
 		}
 		b.WriteString("\n")
 	}
+}
+
+// serviceSummary marca los puertos UDP sin respuesta, que pueden estar
+// abiertos o filtrados, para que no se lean como abiertos confirmados.
+func serviceSummary(r Result) string {
+	if r.State == "open|filtered" {
+		return strings.TrimSpace(r.Service + " (open|filtered)")
+	}
+	return r.Service
 }
 
 func orDash(s string) string {

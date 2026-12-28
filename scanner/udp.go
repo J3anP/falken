@@ -46,7 +46,8 @@ func scanPortUDP(ctx context.Context, target string, port int, timeoutMs int, re
 			results <- Result{Port: port, State: "open|filtered"}
 			return
 		}
-		results <- Result{Port: port, State: "closed"}
+		// Cualquier otro error (normalmente ICMP "port unreachable") indica
+		// que el puerto está cerrado: no se reporta.
 		return
 	}
 

@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "updated": "2026-12-20",
+  "updated": "2026-12-28",
   "notice": "Generado por cmd/gensigs desde el NVD (severidad HIGH o más) + signatures_manual.json + parches de Debian/Ubuntu. No editar a mano: edita signatures_manual.json y vuelve a generar.",
   "signatures": [
     {
@@ -3839,9 +3839,8 @@
       "product": "apache",
       "affected": [
         {
-          "from": "2.4.0",
-          "to": "2.4.69",
-          "to_excl": true
+          "from": "2.4.68",
+          "to": "2.4.68"
         }
       ],
       "cves": [
